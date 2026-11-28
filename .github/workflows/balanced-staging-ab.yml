@@ -41,8 +41,8 @@ jobs:
           spec.loader.exec_module(mod)
           rows=json.load(open('staging-ab.json'))['samples']
           domestic={'www.baidu.com','www.bilibili.com','www.jd.com'}
-          print('| Group | Endpoint | RR type | Positive | NODATA | Failures | P50 ms | P95 ms | X-Cache H/M/U | Cache admission statuses |')
-          print('|---|---|---|---:|---:|---:|---:|---:|---:|---|')
+          print('| Group | Endpoint | RR type | Positive | NODATA | Missing RR | Failures | P50 ms | P95 ms | X-Cache H/M/U | Cache admission statuses |')
+          print('|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|')
           for group in ('domestic','international'):
               for kind in (None,1,28,65):
                   selected=[r for r in rows if isinstance(r.get('type'),int)
@@ -52,7 +52,7 @@ jobs:
                       if r['host']!='all' or r['type']!='all': continue
                       counts=f"{r['observed_hits']}/{r['observed_misses']}/{r['unknown_cache']}"
                       admission=json.dumps(r['cache_admission'],sort_keys=True)
-                      print(f"| {group} | {r['endpoint']} | {kind or 'all'} | {r['positive']} | {r['nodata']} | {r['failures']} | {r['p50_ms']} | {r['p95_ms']} | {counts} | {admission} |")
+                      print(f"| {group} | {r['endpoint']} | {kind or 'all'} | {r['positive']} | {r['nodata']} | {r['no_requested_rr']} | {r['failures']} | {r['p50_ms']} | {r['p95_ms']} | {counts} | {admission} |")
           from collections import Counter
           print("\\n### DNS RR section types for target cache rejections")
           print('| Group | Query type | Rejected samples | Answer RR types | Authority RR types | Additional RR types |')

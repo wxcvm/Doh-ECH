@@ -107,6 +107,26 @@ def dns_section_types(data):
     return sections
 
 
+def dns_outcome(flags, kind, rr_types):
+    """Separate presence of a requested RR from merely receiving NOERROR."""
+    rcode = flags & 15
+    if flags & 0x200:
+        return "truncated"
+    if rcode == 3:
+        return "nxdomain"
+    if rcode == 2:
+        return "servfail"
+    if rcode:
+        return "dns_error"
+    if kind in rr_types["answer"]:
+        return "noerror"
+    # A CNAME chain plus SOA with no terminal RR is a negative-answer candidate.
+    # This is a diagnostic classification, not proof of authoritative NODATA.
+    if 6 in rr_types["authority"] or (not rr_types["answer"] and not rr_types["authority"]):
+        return "nodata"
+    return "no_requested_rr"
+
+
 def dns_probe(url, host, kind, timeout, method="POST"):
     packet = query(host, kind)
     # workers.dev rejects some default library user agents before Worker execution.
@@ -138,16 +158,7 @@ def dns_probe(url, host, kind, timeout, method="POST"):
     # A successful HTTP request can still carry SERVFAIL, NXDOMAIN or a truncated DNS
     # reply. Preserve the actual outcome instead of counting it as a fast DNS success.
     rcode = flags & 15
-    if flags & 0x200:
-        outcome = "truncated"
-    elif rcode == 0:
-        outcome = "noerror" if an else "nodata"
-    elif rcode == 3:
-        outcome = "nxdomain"
-    elif rcode == 2:
-        outcome = "servfail"
-    else:
-        outcome = "dns_error"
+    outcome = dns_outcome(flags, kind, rr_types)
     return {"ms": round((time.monotonic()-start)*1000, 2), "cache": cache,
             "route": route, "cache_status": cache_status, "outcome": outcome, "rcode_low4": rcode,
             "truncated": bool(flags & 0x200), "answers": an, "rr_types": rr_types,

@@ -1946,8 +1946,9 @@ function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) 
     // Keep A/AAAA at 100ms unless the primary has recent failures.
     const domesticWire = kind === 'wire' && endpoints === BALANCED_CN_WIRE;
     const hedgeDelay = url => {
-        if (!domesticWire) return 100;
         const h = upstreamHealth.get(key(url));
+        console.log('hedge-debug', kind, endpoints === BALANCED_CN_WIRE, queryType, h ? {age:now-h.updated,latency:h.latency,failures:h.failures} : null);
+        if (!domesticWire) return 100;
         if (!h || now < h.updated || now - h.updated > 60_000) return queryType === 65 ? 50 : 100;
         if (h.failures) return 25;
         if (queryType !== 65) return 100;

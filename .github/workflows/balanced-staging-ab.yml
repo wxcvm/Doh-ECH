@@ -53,6 +53,15 @@ jobs:
                       counts=f"{r['observed_hits']}/{r['observed_misses']}/{r['unknown_cache']}"
                       admission=json.dumps(r['cache_admission'],sort_keys=True)
                       print(f"| {group} | {r['endpoint']} | {kind or 'all'} | {r['positive']} | {r['nodata']} | {r['no_requested_rr']} | {r['failures']} | {r['p50_ms']} | {r['p95_ms']} | {counts} | {admission} |")
+          print("\\n### Domestic NODATA latency and negative cache")
+          print('| Endpoint | RR type | NODATA | P50 ms | P95 ms | Negative stored | Negative hits | Hit P50 ms |')
+          print('|---|---|---:|---:|---:|---:|---:|---:|')
+          for kind in (None,28,65):
+              selected=[r for r in rows if isinstance(r.get('type'),int) and r['host'] in domestic
+                  and (kind is None or r['type']==kind)]
+              for r in mod.summarize(selected):
+                  if r['host']!='all' or r['type']!='all': continue
+                  print(f"| {r['endpoint']} | {kind or 'all'} | {r['nodata']} | {r['nodata_p50_ms']} | {r['nodata_p95_ms']} | {r['negative_stored']} | {r['negative_hits']} | {r['negative_hit_p50_ms']} |")
           from collections import Counter
           print("\\n### DNS RR section types for target cache rejections")
           print('| Group | Query type | Rejected samples | Answer RR types | Authority RR types | Additional RR types |')

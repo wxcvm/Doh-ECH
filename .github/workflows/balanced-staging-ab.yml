@@ -26,6 +26,26 @@ jobs:
               assert row['samples']==90, row
               assert not row['failures'], row
           PY
+      - name: Report domestic and international latency separately
+        run: |
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import importlib.util, json
+          spec=importlib.util.spec_from_file_location('summary','scripts/benchmark-summary.py')
+          mod=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          rows=json.load(open('staging-ab.json'))['samples']
+          domestic={'www.baidu.com','www.bilibili.com','www.jd.com'}
+          print('| Group | Endpoint | RR type | Positive | NODATA | Failures | P50 ms | P95 ms | Hits / unknown |')
+          print('|---|---|---|---:|---:|---:|---:|---:|---:|')
+          for group in ('domestic','international'):
+              for kind in (None,1,28,65):
+                  selected=[r for r in rows if isinstance(r.get('type'),int)
+                      and (r['host'] in domestic)==(group=='domestic')
+                      and (kind is None or r['type']==kind)]
+                  for r in mod.summarize(selected):
+                      if r['host']!='all' or r['type']!='all': continue
+                      print(f"| {group} | {r['endpoint']} | {kind or 'all'} | {r['positive']} | {r['nodata']} | {r['failures']} | {r['p50_ms']} | {r['p95_ms']} | {r['observed_hits']} / {r['unknown_cache']} |")
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:

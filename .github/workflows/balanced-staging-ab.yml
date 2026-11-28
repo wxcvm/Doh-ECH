@@ -35,8 +35,8 @@ jobs:
           spec.loader.exec_module(mod)
           rows=json.load(open('staging-ab.json'))['samples']
           domestic={'www.baidu.com','www.bilibili.com','www.jd.com'}
-          print('| Group | Endpoint | RR type | Positive | NODATA | Failures | P50 ms | P95 ms | Hits / unknown |')
-          print('|---|---|---|---:|---:|---:|---:|---:|---:|')
+          print('| Group | Endpoint | RR type | Positive | NODATA | Failures | P50 ms | P95 ms | X-Cache H/M/U | Cache admission statuses |')
+          print('|---|---|---|---:|---:|---:|---:|---:|---:|---|')
           for group in ('domestic','international'):
               for kind in (None,1,28,65):
                   selected=[r for r in rows if isinstance(r.get('type'),int)
@@ -44,7 +44,9 @@ jobs:
                       and (kind is None or r['type']==kind)]
                   for r in mod.summarize(selected):
                       if r['host']!='all' or r['type']!='all': continue
-                      print(f"| {group} | {r['endpoint']} | {kind or 'all'} | {r['positive']} | {r['nodata']} | {r['failures']} | {r['p50_ms']} | {r['p95_ms']} | {r['observed_hits']} / {r['unknown_cache']} |")
+                      counts=f"{r['observed_hits']}/{r['observed_misses']}/{r['unknown_cache']}"
+                      admission=json.dumps(r['cache_admission'],sort_keys=True)
+                      print(f"| {group} | {r['endpoint']} | {kind or 'all'} | {r['positive']} | {r['nodata']} | {r['failures']} | {r['p50_ms']} | {r['p95_ms']} | {counts} | {admission} |")
           PY
       - uses: actions/upload-artifact@v4
         if: always()

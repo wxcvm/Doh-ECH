@@ -1301,7 +1301,7 @@ binaryReplyOverride=null;
 // Domestic native HTTPS records use the same positive-only, TTL-aged cache.
 {
   const base=question('native-cache.example.cn',65);
-  const path=daily+'&cnEcs=off';
+  const path='/ech?'+daily+'&cnEcs=off';
   const saved=Date.now;
   const start=saved();
   try {

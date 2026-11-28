@@ -1301,7 +1301,7 @@ binaryReplyOverride=null;
 // Domestic native HTTPS records use the same positive-only, TTL-aged cache.
 {
   const base=question('native-cache.example.cn',65);
-  const path='/ech?'+daily+'&cnEcs=off';
+  const path=daily+'&cnEcs=off';
   const saved=Date.now;
   const start=saved();
   try {
@@ -1337,7 +1337,7 @@ binaryReplyOverride=null;
   const path=daily+'&cnEcs=off';
   const base=question('cache-admission.example.cn',1);
   async function status(body){
-    const response=await request(path,{method:'POST',headers:{'Content-Type':'application/dns-message'},body});
+    const response=await request('/ech?'+path,{method:'POST',headers:{'Content-Type':'application/dns-message'},body});
     return response.headers.get('X-DNS-Cache-Status');
   }
   try {

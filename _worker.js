@@ -241,12 +241,23 @@ function balancedCacheWrite(cache,key,packet,type,clientOpt,stored=Date.now()) {
     if(!key)return 'bypass-query';
     if(packet.byteLength>4096)return 'reject-size';
     const p=inspectDnsWire(packet),v=new DataView(packet);
-    if(!p || (p.flags&0x022f) || !v.getUint16(6) || v.getUint16(8))return 'reject-shape';
+    if(!p)return 'reject-parse';
+    // Keep AD responses out of this short-lived cache: without DNSSEC records
+    // we cannot prove that the signature remains valid for the cached lifetime.
+    if(p.flags&0x0200)return 'reject-truncated';
+    if(p.flags&0x0020)return 'reject-ad';
+    if(p.flags&0x000f)return 'reject-rcode';
+    if(!v.getUint16(6))return 'reject-empty';
+    if(v.getUint16(8))return 'reject-authority';
     const ar=v.getUint16(10),opt=p.opt;
     // Preserve a native empty OPT only for the matching EDNS query. Never cache
     // response-specific options or age the OPT pseudo-record's flags as a TTL.
-    if(ar>1 || (ar===1 && (!clientOpt || !opt || opt.end!==packet.byteLength ||
-        opt.rdlength!==0 || opt.ttl!==0)))return 'reject-additional';
+    if(ar>1)return 'reject-additional-count';
+    if(ar===1&&!opt)return 'reject-additional-non-opt';
+    if(ar===1&&opt.end!==packet.byteLength)return 'reject-additional-trailing';
+    if(ar===1&&opt.rdlength!==0)return 'reject-opt-data';
+    if(ar===1&&opt.ttl!==0)return 'reject-opt-flags';
+    if(ar===1&&!clientOpt)return 'reject-unrequested-opt';
     const records=p.records.slice(0,v.getUint16(6));
     if(!records.some(r=>r.type===type) || records.some(r=>!(type===65?[5,65]:[1,5,28]).includes(r.type)))return 'reject-records';
     // RFC 2181 section 8: TTLs with the high bit set are treated as zero.

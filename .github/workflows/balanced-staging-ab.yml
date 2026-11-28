@@ -1,0 +1,42 @@
+name: Staging Balanced A-B comparison
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/balanced-staging-ab.yml'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare same policy on staging and production
+        run: |
+          python3 scripts/balanced-probe.py --url 'https://doh-ech-test.shizuku2023.workers.dev/ech?enhance=balanced&cnEcs=off' --baseline-url 'https://doh-ech.shizuku2023.workers.dev/ech?enhance=balanced&cnEcs=off' --rounds 5 --timeout 5 --dns-only > staging-ab.json
+          python3 scripts/benchmark-summary.py staging-ab.json --markdown | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 scripts/benchmark-summary.py staging-ab.json > staging-ab-summary.json
+          python3 - <<'PY'
+          import json
+          rows=json.load(open('staging-ab-summary.json'))
+          overall={r['endpoint']:r for r in rows if r['host']=='all' and r['type']=='all'}
+          for endpoint in ('target','baseline'):
+              row=overall[endpoint]
+              assert row['samples']==90, row
+              assert not row['failures'], row
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: staging-ab
+          path: |
+            staging-ab.json
+            staging-ab-summary.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate deployed staging DNS behavior
+        env:
+          DOH_ECH_TEST_URL: https://doh-ech-test.shizuku2023.workers.dev
+        run: node tests/live.mjs

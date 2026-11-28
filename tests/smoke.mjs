@@ -1415,4 +1415,60 @@ binaryReplyOverride=null;
     assert.equal(secondPacket.readUInt32BE(nsTtlOffset),55,'authority TTL ages on hit');
   } finally {Date.now=realNow;binaryReplyOverride=null;}
 }
+// SOA-bounded negative caching is restricted to exact domestic AAAA/HTTPS queries.
+{
+  const path=daily+'&cnEcs=off';
+  const saved=Date.now,start=saved();
+  const name=value=>Buffer.concat([...value.split('.').map(label=>Buffer.concat([Buffer.from([label.length]),Buffer.from(label)])),Buffer.from([0])]);
+  const rr=(owner,type,ttl,rdata)=>{
+    const h=Buffer.alloc(10);h.writeUInt16BE(type,0);h.writeUInt16BE(1,2);h.writeUInt32BE(ttl,4);h.writeUInt16BE(rdata.length,8);
+    return Buffer.concat([owner,h,rdata]);
+  };
+  function reply(q,{zone='example.cn',minimum=20,soaTtl=90,cname=true,loop=false,code=0,bad=false}={}){
+    const p=Buffer.from(q);p.writeUInt16BE(0x8180|code,2);p.writeUInt16BE(cname?1:0,6);p.writeUInt16BE(1,8);p.writeUInt16BE(0,10);
+    const target=loop?Buffer.from([0xc0,0x0c]):name('alias.example.cn');
+    const soaFields=Buffer.alloc(20);soaFields.writeUInt32BE(minimum,16);
+    const data=Buffer.concat([name('ns.example.cn'),name('hostmaster.example.cn'),soaFields]);
+    return Buffer.concat([p,...(cname?[rr(Buffer.from([0xc0,0x0c]),5,60,target)]:[]),rr(name(zone),6,soaTtl,bad?data.subarray(0,-1):data)]);
+  }
+  async function read(q,params=path){
+    const response=await request('/ech?'+params,{method:'POST',headers:{'Content-Type':'application/dns-message'},body:q});
+    return {status:response.headers.get('X-DNS-Cache-Status'),packet:Buffer.from(await response.arrayBuffer())};
+  }
+  try{
+    Date.now=()=>start;
+    const q=question('negative-soa.example.cn',28);
+    binaryReplyOverride=b=>reply(b);
+    const first=await read(q);assert.equal(first.status,'negative-stored');
+    const before=wireBodies.length;
+    Date.now=()=>start+5000;
+    const next=Buffer.from(q);next.writeUInt16BE(0xabcd,0);
+    const hit=await read(next);assert.equal(hit.status,'negative-hit');
+    assert.equal(wireBodies.length,before);
+    assert.equal(hit.packet.readUInt16BE(0),0xabcd);
+    assert.equal(hit.packet.readUInt16BE(6),1);assert.equal(hit.packet.readUInt16BE(8),1);
+    assert.equal(hit.packet.readUInt32BE(q.length+6),55,'CNAME TTL ages');
+    const soaOffset=q.length+12+name('alias.example.cn').length+name('example.cn').length+4;
+    assert.equal(hit.packet.readUInt32BE(soaOffset),15,'SOA TTL bounded by MINIMUM and elapsed age');
+    Date.now=()=>start+20000;
+    assert.equal((await read(q)).status,'negative-stored','negative entry expires at SOA minimum');
+    const https=question('negative-https.example.cn',65);
+    binaryReplyOverride=b=>reply(b,{cname:false,minimum:120,soaTtl:80});
+    assert.equal((await read(https)).status,'negative-stored');
+    Date.now=()=>start+25000;
+    const capped=await read(https);assert.equal(capped.status,'negative-hit');
+    assert.equal(capped.packet.readUInt32BE(https.length+name('example.cn').length+4),25);
+    for(const [label,opts] of [['zone',{zone:'unrelated.cn'}],['loop',{loop:true}],['zero',{minimum:0}],['bad',{bad:true}],['nxdomain',{code:3}]]){
+      const probe=question('negative-'+label+'.example.cn',28);
+      binaryReplyOverride=b=>reply(b,opts);
+      assert.notEqual((await read(probe)).status,'negative-stored',label);
+      assert.notEqual((await read(probe)).status,'negative-hit',label);
+    }
+    binaryReplyOverride=b=>reply(b,{cname:false});
+    const intl=question('negative-intl.example.com',28);
+    assert.notEqual((await read(intl,daily)).status,'negative-stored');
+    const a=question('negative-a.example.cn',1);
+    assert.notEqual((await read(a)).status,'negative-stored');
+  } finally {Date.now=saved;binaryReplyOverride=null;}
+}
 console.log('Doh-ECH smoke tests passed (including record-type hedge, DNS cache TTL, authority aging, Meta ECH and ECS)');

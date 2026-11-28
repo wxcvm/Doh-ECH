@@ -14,8 +14,14 @@ def percentile(values, p):
 def classify(row):
     if row.get("error") or row.get("truncated") or row.get("rcode_low4") != 0:
         return "failure"
+    if row.get("outcome") == "no_requested_rr":
+        return "no_requested_rr"
     if row.get("outcome") == "nodata" or row.get("answers") == 0:
         return "nodata"
+    # Older probe artifacts may label CNAME-only answers as noerror.
+    rr = row.get("rr_types")
+    if rr is not None and row["type"] not in rr["answer"]:
+        return "nodata" if 6 in rr["authority"] else "no_requested_rr"
     ms = row.get("ms")
     if isinstance(ms, bool) or not isinstance(ms, (int,float)) or not math.isfinite(ms) or ms < 0:
         return "failure"
@@ -36,11 +42,12 @@ def summarize(rows):
         positive = [r for r in samples if classify(r) == "positive"]
         failures = sum(classify(r) == "failure" for r in samples)
         nodata = sum(classify(r) == "nodata" for r in samples)
+        missing = sum(classify(r) == "no_requested_rr" for r in samples)
         observed = [r for r in positive if r.get("cache")]
         hits = [r for r in observed if r["cache"] in ("DOMESTIC_HIT","INTERNATIONAL_HIT","DOH_HIT")]
         misses = [r for r in observed if r["cache"] in ("DOMESTIC_MISS","INTERNATIONAL_MISS","DOH_MISS")]
         output.append({"endpoint":endpoint,"host":host,"type":kind,"samples":len(samples),
-          "positive":len(positive),"nodata":nodata,"failures":failures,
+          "positive":len(positive),"nodata":nodata,"no_requested_rr":missing,"failures":failures,
           "failure_rate":round(failures/len(samples),4),
           "p50_ms":percentile([r["ms"] for r in positive],.5),
           "p95_ms":percentile([r["ms"] for r in positive],.95),
@@ -64,13 +71,13 @@ def main():
     if not a.markdown:
         print(json.dumps(rows,indent=2))
         return
-    print("| Endpoint | Host | Type | Samples | Positive | NODATA | Failures | P50 ms | P95 ms | Cache H/M/? |")
-    print("|---|---|---|---:|---:|---:|---:|---:|---:|---:|")
+    print("| Endpoint | Host | Type | Samples | Positive | NODATA | Missing RR | Failures | P50 ms | P95 ms | Cache H/M/? |")
+    print("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for r in rows:
-        values=[r[k] for k in ("endpoint","host","type","samples","positive","nodata","failures","p50_ms","p95_ms")]
+        values=[r[k] for k in ("endpoint","host","type","samples","positive","nodata","no_requested_rr","failures","p50_ms","p95_ms")]
         values.append(f'{r["observed_hits"]}/{r["observed_misses"]}/{r["unknown_cache"]}')
         print("| "+" | ".join("—" if x is None else str(x).replace("|","\\|") for x in values)+" |")
-    print("\nLatency percentiles cover positive replies only; NODATA and failures are separate. Small sample tails are descriptive, not stable estimates. Missing cache headers are unknown. No end-to-end ECH claim.")
+    print("\nLatency percentiles cover replies containing the requested RR type only; NODATA candidates, missing requested RR and failures are separate. Old artifacts without RR types retain their original classification. Small sample tails are descriptive, not stable estimates. Missing cache headers are unknown. No end-to-end ECH claim.")
 
 if __name__=="__main__":
     main()

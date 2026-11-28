@@ -238,23 +238,25 @@ function balancedCacheRead(cache,key,id) {
     return out;
 }
 function balancedCacheWrite(cache,key,packet,type,clientOpt,stored=Date.now()) {
-    if(!key || packet.byteLength>4096)return;
+    if(!key)return 'bypass-query';
+    if(packet.byteLength>4096)return 'reject-size';
     const p=inspectDnsWire(packet),v=new DataView(packet);
-    if(!p || (p.flags&0x022f) || !v.getUint16(6) || v.getUint16(8))return;
+    if(!p || (p.flags&0x022f) || !v.getUint16(6) || v.getUint16(8))return 'reject-shape';
     const ar=v.getUint16(10),opt=p.opt;
     // Preserve a native empty OPT only for the matching EDNS query. Never cache
     // response-specific options or age the OPT pseudo-record's flags as a TTL.
     if(ar>1 || (ar===1 && (!clientOpt || !opt || opt.end!==packet.byteLength ||
-        opt.rdlength!==0 || opt.ttl!==0)))return;
+        opt.rdlength!==0 || opt.ttl!==0)))return 'reject-additional';
     const records=p.records.slice(0,v.getUint16(6));
-    if(!records.some(r=>r.type===type) || records.some(r=>!(type===65?[5,65]:[1,5,28]).includes(r.type)))return;
+    if(!records.some(r=>r.type===type) || records.some(r=>!(type===65?[5,65]:[1,5,28]).includes(r.type)))return 'reject-records';
     // RFC 2181 section 8: TTLs with the high bit set are treated as zero.
     const ttl=Math.min(300,...records.map(r=>r.ttl>=0x80000000?0:r.ttl));
-    if(!ttl)return;
+    if(!ttl)return 'reject-ttl';
     // Replacing an existing entry must not evict an unrelated hot name.
     cache.delete(key);
     if(cache.size>=512)cache.delete(cache.keys().next().value);
     cache.set(key,{packet:packet.slice(0),stored,ttl,offsets:records.map(r=>r.ttlOffset)});
+    return 'stored';
 }
 async function forwardBalanced(rawBuffer, domain, config, clientIP) {
     const domestic=balancedDomestic(domain),group=domestic?'domestic':'international',start=Date.now(),m=runtimeMetrics.routing;
@@ -287,7 +289,7 @@ async function forwardBalancedCore(rawBuffer, domain, config, clientIP, domestic
     }
     const c=runtimeMetrics.cache[domestic?'domestic':'international'];
     if(!key)c.bypasses++;else if(hit)c.hits++;else c.misses++;
-    if(hit)return dnsResponse(hit,{'X-Cache':domestic?'DOMESTIC_HIT':'INTERNATIONAL_HIT'});
+    if(hit)return dnsResponse(hit,{'X-Cache':domestic?'DOMESTIC_HIT':'INTERNATIONAL_HIT','X-DNS-Cache-Status':'hit'});
     // Track every active upstream attempt, including callers that timed out waiting.
     // Otherwise the first caller can clear the marker while a second is still fetching.
     if(pendingKey)balancedPending.set(pendingKey,(balancedPending.get(pendingKey)||0)+1);
@@ -303,7 +305,7 @@ async function forwardBalancedCore(rawBuffer, domain, config, clientIP, domestic
             const result=await forwardQuery(injection.body,BALANCED_CN_WIRE,preferRecord,injection);
             const candidate=await result.arrayBuffer();
             const packet=(new DataView(candidate).getUint16(2)&15)===2?null:candidate;
-            if(packet) {runtimeMetrics.ecs.wireAccepted++;balancedCacheWrite(cache,key,packet,type,clientOpt);return dnsResponse(packet);}
+            if(packet) {runtimeMetrics.ecs.wireAccepted++;const status=balancedCacheWrite(cache,key,packet,type,clientOpt);return dnsResponse(packet,{'X-DNS-Cache-Status':status});}
             runtimeMetrics.ecs.wireRetries++;
         }
     }
@@ -312,11 +314,11 @@ async function forwardBalancedCore(rawBuffer, domain, config, clientIP, domestic
     if (domestic && (new DataView(packet).getUint16(2) & 15) === 2) {
         runtimeMetrics.routing.fallback++;
         const fallback = await forwardQuery(rawBuffer, BALANCED_INTL_WIRE,preferRecord);
-        return dnsResponse(await fallback.arrayBuffer(),{'X-DNS-Route':'domestic_fallback'});
+        return dnsResponse(await fallback.arrayBuffer(),{'X-DNS-Route':'domestic_fallback','X-DNS-Cache-Status':'bypass-fallback'});
     }
     // Do not cache a no-ECS retry under a personalized ECS key, or an international fallback.
-    if(!ecs)balancedCacheWrite(cache,key,packet,type,clientOpt);
-    return dnsResponse(packet);
+    const status=!ecs?balancedCacheWrite(cache,key,packet,type,clientOpt):'bypass-ecs-retry';
+    return dnsResponse(packet,{'X-DNS-Cache-Status':status});
     } finally {
         if(pendingKey) {
             const remaining=balancedPending.get(pendingKey)-1;

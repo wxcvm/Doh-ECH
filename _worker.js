@@ -259,19 +259,28 @@ function balancedCacheWrite(cache,key,packet,type,clientOpt,stored=Date.now()) {
     if(p.flags&0x0200)return 'reject-truncated';
     if(p.flags&0x0020)return 'reject-ad';
     if(p.flags&0x000f)return 'reject-rcode';
-    if(!v.getUint16(6))return 'reject-empty';
-    if(v.getUint16(8))return 'reject-authority';
-    const ar=v.getUint16(10),opt=p.opt;
-    // Preserve a native empty OPT only for the matching EDNS query. Never cache
-    // response-specific options or age the OPT pseudo-record's flags as a TTL.
-    if(ar>1)return 'reject-additional-count';
-    if(ar===1&&!opt)return 'reject-additional-non-opt';
-    if(ar===1&&opt.end!==packet.byteLength)return 'reject-additional-trailing';
-    if(ar===1&&opt.rdlength!==0)return 'reject-opt-data';
-    if(ar===1&&opt.ttl!==0)return 'reject-opt-flags';
-    if(ar===1&&!clientOpt)return 'reject-unrequested-opt';
-    const records=p.records.slice(0,v.getUint16(6));
-    if(!records.some(r=>r.type===type) || records.some(r=>!(type===65?[5,65]:[1,5,28]).includes(r.type)))return 'reject-records';
+    const an=v.getUint16(6),ns=v.getUint16(8),ar=v.getUint16(10);
+    if(!an)return 'reject-empty';
+    const answerRecords=p.records.slice(0,an);
+    const authorityRecords=p.records.slice(an,an+ns);
+    const additionalRecords=p.records.slice(an+ns);
+    // Cache only conventional delegation metadata; age every retained RRset.
+    if(authorityRecords.some(r=>![2,6].includes(r.type)))return 'reject-authority-type';
+    const optRecords=additionalRecords.filter(r=>r.type===41);
+    const otherAdditional=additionalRecords.filter(r=>r.type!==41);
+    if(optRecords.length>1)return 'reject-opt-count';
+    if(optRecords.length===1) {
+        if(!opt)return 'reject-opt-shape';
+        if(opt.rdlength!==0)return 'reject-opt-data';
+        if(opt.ttl!==0)return 'reject-opt-flags';
+        if(otherAdditional.length)return 'reject-opt-with-additional';
+        if(!clientOpt)return 'reject-unrequested-opt';
+    }
+    if(otherAdditional.some(r=>![1,28].includes(r.type)))return 'reject-additional-type';
+    const allowedAnswers=type===65?[5,65]:[1,5,28];
+    if(!answerRecords.some(r=>r.type===type) || answerRecords.some(r=>!allowedAnswers.includes(r.type)))return 'reject-records';
+    // Age answer, authority and glue TTLs together; never treat OPT flags as TTL.
+    const records=[...answerRecords,...authorityRecords,...otherAdditional];
     // RFC 2181 section 8: TTLs with the high bit set are treated as zero.
     const ttl=Math.min(300,...records.map(r=>r.ttl>=0x80000000?0:r.ttl));
     if(!ttl)return 'reject-ttl';

@@ -27,6 +27,21 @@ class BenchmarkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             probe.dns_section_types(packet[:-1])
 
+    def test_requested_record_outcomes(self):
+        cname_soa={"answer":[5,5],"authority":[6],"additional":[]}
+        cname_only={"answer":[5],"authority":[],"additional":[]}
+        positive={"answer":[5,28],"authority":[],"additional":[]}
+        self.assertEqual(probe.dns_outcome(0x8180,28,cname_soa),"nodata")
+        self.assertEqual(probe.dns_outcome(0x8180,65,cname_only),"no_requested_rr")
+        self.assertEqual(probe.dns_outcome(0x8180,28,positive),"noerror")
+        self.assertEqual(probe.dns_outcome(0x8183,28,cname_soa),"nxdomain")
+        self.assertEqual(probe.dns_outcome(0x8380,28,positive),"truncated")
+        base={"host":"example.com","type":28,"rcode_low4":0,"answers":2,"outcome":"noerror"}
+        rows=[dict(base,ms=1000,rr_types=cname_soa),dict(base,ms=500,rr_types=cname_only),dict(base,ms=30,rr_types=positive)]
+        total=next(r for r in m.summarize(rows) if r["host"]=="all")
+        self.assertEqual((total["positive"],total["nodata"],total["no_requested_rr"],total["failures"]),(1,1,1,0))
+        self.assertEqual(total["p95_ms"],30)
+
     def test_percentile(self):
         self.assertIsNone(m.percentile([], .95))
         self.assertEqual(m.percentile([50,10,20,30,40], .5),30)

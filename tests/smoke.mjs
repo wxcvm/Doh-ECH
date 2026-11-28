@@ -1275,7 +1275,7 @@ binaryReplyOverride=null;
   const savedNow=Date.now;
   const delays=[];
   try {
-    Date.now=()=>savedNow()+120000;
+    Date.now=()=>savedNow()+86400000; // force every prior upstream-health sample stale
     globalThis.setTimeout=(fn,ms,...args)=>{
       delays.push(ms);
       return savedTimer(fn,ms,...args);

@@ -14,6 +14,9 @@ def percentile(values, p):
 def classify(row):
     if row.get("error") or row.get("truncated") or row.get("rcode_low4") != 0:
         return "failure"
+    ms = row.get("ms")
+    if isinstance(ms, bool) or not isinstance(ms, (int,float)) or not math.isfinite(ms) or ms < 0:
+        return "failure"
     if row.get("outcome") == "no_requested_rr":
         return "no_requested_rr"
     if row.get("outcome") == "nodata" or row.get("answers") == 0:
@@ -22,9 +25,6 @@ def classify(row):
     rr = row.get("rr_types")
     if rr is not None and row["type"] not in rr["answer"]:
         return "nodata" if 6 in rr["authority"] else "no_requested_rr"
-    ms = row.get("ms")
-    if isinstance(ms, bool) or not isinstance(ms, (int,float)) or not math.isfinite(ms) or ms < 0:
-        return "failure"
     return "positive"
 
 def summarize(rows):
@@ -41,7 +41,10 @@ def summarize(rows):
     for (endpoint,host,kind), samples in sorted(groups.items()):
         positive = [r for r in samples if classify(r) == "positive"]
         failures = sum(classify(r) == "failure" for r in samples)
-        nodata = sum(classify(r) == "nodata" for r in samples)
+        negatives = [r for r in samples if classify(r) == "nodata"]
+        nodata = len(negatives)
+        negative_hits = [r for r in negatives if r.get("cache_status") == "negative-hit"]
+        negative_stored = [r for r in negatives if r.get("cache_status") == "negative-stored"]
         missing = sum(classify(r) == "no_requested_rr" for r in samples)
         observed = [r for r in positive if r.get("cache")]
         hits = [r for r in observed if r["cache"] in ("DOMESTIC_HIT","INTERNATIONAL_HIT","DOH_HIT")]
@@ -49,6 +52,11 @@ def summarize(rows):
         output.append({"endpoint":endpoint,"host":host,"type":kind,"samples":len(samples),
           "positive":len(positive),"nodata":nodata,"no_requested_rr":missing,"failures":failures,
           "failure_rate":round(failures/len(samples),4),
+          "nodata_p50_ms":percentile([r["ms"] for r in negatives],.5),
+          "nodata_p95_ms":percentile([r["ms"] for r in negatives],.95),
+          "negative_hits":len(negative_hits),
+          "negative_stored":len(negative_stored),
+          "negative_hit_p50_ms":percentile([r["ms"] for r in negative_hits],.5),
           "p50_ms":percentile([r["ms"] for r in positive],.5),
           "p95_ms":percentile([r["ms"] for r in positive],.95),
           "observed_hits":len(hits),"observed_misses":len(misses),

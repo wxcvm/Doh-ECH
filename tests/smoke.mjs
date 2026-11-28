@@ -1268,8 +1268,8 @@ Date.now=()=>realNow()+61000;
 assert.equal((await cacheReq(daily,lruHot)).hit,null);
 Date.now=realNow;
 binaryReplyOverride=null;
-// Cold domestic upstream health uses a 50ms hedge; a fast primary must
-// still return before launching another upstream. International stays at 100ms.
+// Keep A/AAAA on the conservative 100ms hedge; only cold domestic HTTPS
+// uses 50ms. A fast primary must not launch a duplicate upstream request.
 {
   const savedTimer=globalThis.setTimeout;
   const savedNow=Date.now;
@@ -1284,9 +1284,20 @@ binaryReplyOverride=null;
     const start=wireBodies.length;
     const result=await cacheReq(daily+'&cnEcs=off',question('adaptive-hedge.example.cn',1));
     assert.equal(result.packet.readUInt16BE(6),1);
-    assert.equal(wireBodies.length-start,1,'fast domestic primary must not duplicate upstream fetch');
-    assert.ok(delays.includes(50),'cold domestic hedge is scheduled at 50ms');
+    assert.equal(wireBodies.length-start,1,'fast domestic A primary must not duplicate upstream fetch');
+    assert.ok(delays.includes(100),'cold domestic A keeps the 100ms hedge');
     delays.length=0;
+    binaryReplyOverride=q=>{
+      const p=Buffer.from(q);p.writeUInt16BE(0x8180,2);p.writeUInt16BE(1,6);
+      return Buffer.concat([p,nativeRR]);
+    };
+    const httpsStart=wireBodies.length;
+    const https=await cacheReq(daily+'&cnEcs=off',question('adaptive-hedge-https.example.cn',65));
+    assert.equal(https.packet.readUInt16BE(6),1);
+    assert.equal(wireBodies.length-httpsStart,1,'fast domestic HTTPS primary must not duplicate upstream fetch');
+    assert.ok(delays.includes(50),'cold domestic HTTPS uses the 50ms hedge');
+    delays.length=0;
+    binaryReplyOverride=q=>addressReply(q,q.length);
     const intlStart=wireBodies.length;
     const intl=await cacheReq(daily,question('adaptive-hedge.example.com',1));
     assert.equal(intl.packet.readUInt16BE(6),1);

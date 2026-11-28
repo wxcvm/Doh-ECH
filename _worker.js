@@ -271,7 +271,8 @@ async function forwardBalancedCore(rawBuffer, domain, config, clientIP, domestic
     const ecs=domestic?balancedEcsIP(config,clientIP):'';
     const parsed=inspectDnsWire(rawBuffer);
     const cache=domestic?domesticWireCache:internationalWireCache;
-    const key=balancedCacheKey(rawBuffer,ecsPrefix(ecs)||'none',parsed,domestic?[1,28]:[1,28,65]);
+    // Cache native positive HTTPS records under the same exact wire/ECS key as addresses.
+    const key=balancedCacheKey(rawBuffer,ecsPrefix(ecs)||'none',parsed,[1,28,65]);
     const id=new DataView(rawBuffer).getUint16(0);
     let hit=key&&balancedCacheRead(cache,key,id);
     const pendingKey=key&&(domestic?'cn|':'intl|')+key;
@@ -291,7 +292,7 @@ async function forwardBalancedCore(rawBuffer, domain, config, clientIP, domestic
     // Otherwise the first caller can clear the marker while a second is still fetching.
     if(pendingKey)balancedPending.set(pendingKey,(balancedPending.get(pendingKey)||0)+1);
     try {
-    // Native HTTPS records need complete replies; only ordinary international queries are cacheable.
+    // Native HTTPS records need complete replies; only ordinary positive queries are cacheable.
     const preferRecord=!!key || !!balancedCacheKey(rawBuffer,'none',parsed,[65]);
     const type=key?parsed.questions[0].type:0;
     const clientOpt=!!parsed?.opt;

@@ -1347,8 +1347,11 @@ binaryReplyOverride=null;
 {
   const path=daily+'&cnEcs=off';
   const base=question('cache-admission.example.cn',1);
+  async function fetchWire(body){
+    return request('/ech?'+path,{method:'POST',headers:{'Content-Type':'application/dns-message'},body});
+  }
   async function status(body){
-    const response=await request('/ech?'+path,{method:'POST',headers:{'Content-Type':'application/dns-message'},body});
+    const response=await fetchWire(body);
     return response.headers.get('X-DNS-Cache-Status');
   }
   try {
@@ -1369,7 +1372,14 @@ binaryReplyOverride=null;
       p.writeUInt16BE(p.readUInt16BE(10)+1,10);
       return Buffer.concat([p,Buffer.from([0,0,41,4,208,0,0,0,0,0,0])]);
     };
-    assert.equal(await status(opt),'reject-unrequested-opt');
+    const first=await fetchWire(opt);
+    const firstPacket=Buffer.from(await first.arrayBuffer());
+    assert.equal(first.headers.get('X-DNS-Cache-Status'),'stored');
+    assert.equal(firstPacket.readUInt16BE(10),0,'unrequested empty OPT is stripped from first response');
+    const second=await fetchWire(opt);
+    assert.equal(second.headers.get('X-Cache'),'DOMESTIC_HIT');
+    const secondPacket=Buffer.from(await second.arrayBuffer());
+    assert.equal(secondPacket.readUInt16BE(10),0,'cache hit preserves canonical no-OPT response');
   } finally {binaryReplyOverride=null;}
 }
 console.log('Doh-ECH smoke tests passed (including adaptive upstreams, Meta ECH, owner TTL and ECS)');

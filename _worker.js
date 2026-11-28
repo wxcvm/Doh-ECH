@@ -237,6 +237,18 @@ function balancedCacheRead(cache,key,id) {
     for(const offset of entry.offsets)v.setUint32(offset,v.getUint32(offset)-age);
     return out;
 }
+function stripUnrequestedEmptyOpt(packet,clientOpt) {
+    if(clientOpt)return packet;
+    const p=inspectDnsWire(packet);
+    if(!p||p.optCount!==1||!p.opt)return packet;
+    const v=new DataView(packet);
+    // An empty OPT added by an upstream is not useful to a client that did not
+    // send EDNS. Strip only the sole, empty OPT; preserve any response options.
+    if(v.getUint16(10)!==1||p.opt.end!==packet.byteLength||p.opt.rdlength!==0||p.opt.ttl!==0)return packet;
+    const out=new Uint8Array(packet).slice(0,p.opt.start);
+    new DataView(out.buffer).setUint16(10,0);
+    return out.buffer;
+}
 function balancedCacheWrite(cache,key,packet,type,clientOpt,stored=Date.now()) {
     if(!key)return 'bypass-query';
     if(packet.byteLength>4096)return 'reject-size';
@@ -321,12 +333,13 @@ async function forwardBalancedCore(rawBuffer, domain, config, clientIP, domestic
         }
     }
     const result = await forwardQuery(rawBuffer, domestic ? BALANCED_CN_WIRE : BALANCED_INTL_WIRE,preferRecord);
-    const packet = await result.arrayBuffer();
-    if (domestic && (new DataView(packet).getUint16(2) & 15) === 2) {
+    const upstreamPacket = await result.arrayBuffer();
+    if (domestic && (new DataView(upstreamPacket).getUint16(2) & 15) === 2) {
         runtimeMetrics.routing.fallback++;
         const fallback = await forwardQuery(rawBuffer, BALANCED_INTL_WIRE,preferRecord);
         return dnsResponse(await fallback.arrayBuffer(),{'X-DNS-Route':'domestic_fallback','X-DNS-Cache-Status':'bypass-fallback'});
     }
+    const packet=stripUnrequestedEmptyOpt(upstreamPacket,clientOpt);
     // Do not cache a no-ECS retry under a personalized ECS key, or an international fallback.
     const status=!ecs?balancedCacheWrite(cache,key,packet,type,clientOpt):'bypass-ecs-retry';
     return dnsResponse(packet,{'X-DNS-Cache-Status':status});

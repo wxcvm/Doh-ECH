@@ -14,7 +14,7 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_no_fast_failure_bias(self):
         base={"host":"example.com","type":1,"rcode_low4":0,"answers":1}
-        rows=[dict(base,ms=20,cache="DOH_HIT"),dict(base,ms=100,cache="DOH_MISS"),
+        rows=[dict(base,ms=20,cache="DOH_HIT",cache_status="hit"),dict(base,ms=100,cache="DOH_MISS",cache_status="stored"),
               dict(base,ms=1,rcode_low4=2),dict(base,ms=2,answers=0,outcome="nodata"),
               dict(base,ms=40),dict(base,ms=3,error="HTTP 429"),
               dict(base,ms=4,truncated=True),dict(base,type="system_https",ms=1),
@@ -24,6 +24,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual((target["samples"],target["positive"],target["nodata"],target["failures"]),(7,3,1,3))
         self.assertEqual((target["p50_ms"],target["p95_ms"]),(40,100))
         self.assertEqual((target["observed_hits"],target["observed_misses"],target["unknown_cache"]),(1,1,1))
+        self.assertEqual(target["cache_admission"],{"hit":1,"stored":1,"unknown":5})
         baseline=next(r for r in result if r["endpoint"]=="baseline" and r["host"]=="all")
         self.assertEqual(baseline["p50_ms"],200)
 

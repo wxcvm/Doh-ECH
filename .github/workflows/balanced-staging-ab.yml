@@ -53,6 +53,19 @@ jobs:
                       counts=f"{r['observed_hits']}/{r['observed_misses']}/{r['unknown_cache']}"
                       admission=json.dumps(r['cache_admission'],sort_keys=True)
                       print(f"| {group} | {r['endpoint']} | {kind or 'all'} | {r['positive']} | {r['nodata']} | {r['failures']} | {r['p50_ms']} | {r['p95_ms']} | {counts} | {admission} |")
+          from collections import Counter
+          print("\\n### DNS RR section types for target cache rejections")
+          print('| Group | Query type | Rejected samples | Answer RR types | Authority RR types | Additional RR types |')
+          print('|---|---:|---:|---|---|---|')
+          for group in ('domestic','international'):
+              for kind in (1,28,65):
+                  selected=[r for r in rows if r.get('endpoint')=='target' and r.get('type')==kind
+                      and (r['host'] in domestic)==(group=='domestic')
+                      and r.get('cache_status')=='reject-records']
+                  if not selected: continue
+                  counts={section:dict(Counter(t for r in selected for t in r.get('rr_types',{}).get(section,[])))
+                      for section in ('answer','authority','additional')}
+                  print(f"| {group} | {kind} | {len(selected)} | {json.dumps(counts['answer'],sort_keys=True)} | {json.dumps(counts['authority'],sort_keys=True)} | {json.dumps(counts['additional'],sort_keys=True)} |")
           PY
       - uses: actions/upload-artifact@v4
         if: always()

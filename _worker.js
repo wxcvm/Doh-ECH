@@ -263,7 +263,7 @@ function balancedCacheWrite(cache,key,packet,type,clientOpt,stored=Date.now()) {
     if(!an)return 'reject-empty';
     const answerRecords=p.records.slice(0,an);
     const authorityRecords=p.records.slice(an,an+ns);
-    const additionalRecords=p.records.slice(an+ns);
+    const additionalRecords=p.records.slice(an+ns),opt=p.opt;
     // Cache only conventional delegation metadata; age every retained RRset.
     if(authorityRecords.some(r=>![2,6].includes(r.type)))return 'reject-authority-type';
     const optRecords=additionalRecords.filter(r=>r.type===41);

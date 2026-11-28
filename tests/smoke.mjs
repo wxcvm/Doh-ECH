@@ -1380,6 +1380,39 @@ binaryReplyOverride=null;
     assert.equal(second.headers.get('X-Cache'),'DOMESTIC_HIT');
     const secondPacket=Buffer.from(await second.arrayBuffer());
     assert.equal(secondPacket.readUInt16BE(10),0,'cache hit preserves canonical no-OPT response');
+    const optData=question('cache-admission-opt-data.example.cn',1);
+    binaryReplyOverride=q=>{
+      const p=addressReply(q,q.length);
+      p.writeUInt16BE(1,10);
+      return Buffer.concat([p,Buffer.from([0,0,41,4,208,0,0,0,0,0,4,0,8,0,0])]);
+    };
+    assert.equal(await status(optData),'reject-opt-data');
   } finally {binaryReplyOverride=null;}
 }
-console.log('Doh-ECH smoke tests passed (including adaptive upstreams, Meta ECH, owner TTL and ECS)');
+// Positive responses with safe authority NS records are cached and all RR TTLs age.
+{
+  const path=daily+'&cnEcs=off';
+  const domain='cache-authority.example.cn';
+  const query=question(domain,1);
+  const realNow=Date.now, start=realNow();
+  try {
+    Date.now=()=>start;
+    binaryReplyOverride=q=>{
+      const p=addressReply(q,q.length);
+      p.writeUInt16BE(1,8);
+      return Buffer.concat([p,Buffer.from([0xc0,0x0c,0,2,0,1,0,0,0,60,0,2,0xc0,0x0c])]);
+    };
+    const first=await request('/ech?'+path,{method:'POST',headers:{'Content-Type':'application/dns-message'},body:query});
+    const firstPacket=Buffer.from(await first.arrayBuffer());
+    const nsTtlOffset=query.length+16+6;
+    assert.equal(first.headers.get('X-DNS-Cache-Status'),'stored');
+    assert.equal(firstPacket.readUInt32BE(nsTtlOffset),60);
+    Date.now=()=>start+5000;
+    const second=await request('/ech?'+path,{method:'POST',headers:{'Content-Type':'application/dns-message'},body:query});
+    const secondPacket=Buffer.from(await second.arrayBuffer());
+    assert.equal(second.headers.get('X-Cache'),'DOMESTIC_HIT');
+    assert.equal(secondPacket.readUInt32BE(query.length+6),55,'answer TTL ages on hit');
+    assert.equal(secondPacket.readUInt32BE(nsTtlOffset),55,'authority TTL ages on hit');
+  } finally {Date.now=realNow;binaryReplyOverride=null;}
+}
+console.log('Doh-ECH smoke tests passed (including record-type hedge, DNS cache TTL, authority aging, Meta ECH and ECS)');

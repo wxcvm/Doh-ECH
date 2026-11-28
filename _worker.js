@@ -1947,7 +1947,6 @@ function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) 
     const domesticWire = kind === 'wire' && endpoints === BALANCED_CN_WIRE;
     const hedgeDelay = url => {
         const h = upstreamHealth.get(key(url));
-        console.log('hedge-debug', kind, endpoints === BALANCED_CN_WIRE, queryType, h ? {age:now-h.updated,latency:h.latency,failures:h.failures} : null);
         if (!domesticWire) return 100;
         if (!h || now < h.updated || now - h.updated > 60_000) return queryType === 65 ? 50 : 100;
         if (h.failures) return 25;

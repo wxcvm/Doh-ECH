@@ -1932,7 +1932,7 @@ function isUsableDnsJson(data, type, requestedName) {
 // Fast valid answers avoid unnecessary subrequests; a slow/failing or incomplete answer
 // immediately or after a short hedge launches the next resolver.
 const upstreamHealth = new Map();
-function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) => a ?? b) {
+function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) => a ?? b, queryType = 0) {
     const now = Date.now();
     const key = url => kind + ':' + url;
     const score = url => {
@@ -1941,15 +1941,16 @@ function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) 
         return h.latency + h.failures * 250;
     };
     const ordered = [...endpoints].sort((a, b) => score(a) - score(b));
-    // Domestic wire latency varies substantially by edge and record type.
-    // Hedge earlier when the observed primary is slow or unhealthy, without
-    // changing resolver membership, reply validation, or per-attempt timeouts.
+    // Only domestic HTTPS/SVCB receives the earlier latency hedge: the staging
+    // A/B showed mixed A/AAAA tails but a repeatable HTTPS tail improvement.
+    // Keep A/AAAA at 100ms unless the primary has recent failures.
     const domesticWire = kind === 'wire' && endpoints === BALANCED_CN_WIRE;
     const hedgeDelay = url => {
         if (!domesticWire) return 100;
         const h = upstreamHealth.get(key(url));
-        if (!h || now < h.updated || now - h.updated > 60_000) return 50;
+        if (!h || now < h.updated || now - h.updated > 60_000) return queryType === 65 ? 50 : 100;
         if (h.failures) return 25;
+        if (queryType !== 65) return 100;
         return Math.max(25, Math.min(100, Math.round(100 - h.latency / 2)));
     };
     return new Promise((resolve, reject) => {
@@ -2548,7 +2549,8 @@ async function forwardQuery(body, upstreams = UPSTREAM_DNS_LIST, preferRecord = 
     try {
         const selected=await raceUpstreams(upstreams, 'wire', requestUpstream,
             value=>!preferRecord || value.rank===3,
-            (a,b)=>!a || b.rank>a.rank?b:a);
+            (a,b)=>!a || b.rank>a.rank?b:a,
+            parsedQuery?.questions?.length===1 ? parsedQuery.questions[0].type : 0);
         return selected.response;
     } catch {
         // Do not turn a 503 HTML page into HTTP 200 application/dns-message.

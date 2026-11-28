@@ -3,7 +3,7 @@
 import argparse
 import json
 import math
-from collections import defaultdict
+from collections import defaultdict, Counter
 
 def percentile(values, p):
     if not values:
@@ -46,6 +46,7 @@ def summarize(rows):
           "p95_ms":percentile([r["ms"] for r in positive],.95),
           "observed_hits":len(hits),"observed_misses":len(misses),
           "unknown_cache":len(positive)-len(hits)-len(misses),
+          "cache_admission":dict(sorted(Counter(r.get("cache_status") or "unknown" for r in samples).items())),
           "hit_p50_ms":percentile([r["ms"] for r in hits],.5),
           "miss_p50_ms":percentile([r["ms"] for r in misses],.5)})
     return output

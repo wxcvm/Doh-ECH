@@ -42,6 +42,19 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual((total["positive"],total["nodata"],total["no_requested_rr"],total["failures"]),(1,1,1,0))
         self.assertEqual(total["p95_ms"],30)
 
+    def test_negative_cache_latency_is_separate(self):
+        base={"host":"example.cn","type":28,"rcode_low4":0,"answers":1}
+        rows=[dict(base,ms=900,outcome="nodata",cache_status="negative-stored"),
+              dict(base,ms=20,outcome="nodata",cache_status="negative-hit"),
+              dict(base,ms=30,outcome="nodata",cache_status="negative-hit"),
+              dict(base,ms=80,outcome="noerror"),
+              dict(base,ms=None,outcome="nodata")]
+        total=next(r for r in m.summarize(rows) if r["host"]=="all")
+        self.assertEqual((total["positive"],total["nodata"],total["failures"]),(1,3,1))
+        self.assertEqual(total["p95_ms"],80)
+        self.assertEqual((total["nodata_p50_ms"],total["nodata_p95_ms"]),(30,900))
+        self.assertEqual((total["negative_hits"],total["negative_stored"],total["negative_hit_p50_ms"]),(2,1,20))
+
     def test_percentile(self):
         self.assertIsNone(m.percentile([], .95))
         self.assertEqual(m.percentile([50,10,20,30,40], .5),30)

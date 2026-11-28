@@ -5,8 +5,27 @@ import unittest
 spec=importlib.util.spec_from_file_location("summary",Path(__file__).with_name("benchmark-summary.py"))
 m=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
+probe_spec=importlib.util.spec_from_file_location("probe",Path(__file__).with_name("balanced-probe.py"))
+probe=importlib.util.module_from_spec(probe_spec)
+probe_spec.loader.exec_module(probe)
 
 class BenchmarkTests(unittest.TestCase):
+    def test_dns_section_type_diagnostics(self):
+        def name(value):
+            return b"".join(bytes([len(label)])+label.encode("ascii") for label in value.split("."))+b"\\0"
+        question=name("example.com")+struct.pack("!HH",28,1)
+        answer=b"\\xc0\\x0c"+struct.pack("!HHIH",28,1,60,16)+bytes(range(16))
+        authority=b"\\xc0\\x0c"+struct.pack("!HHIH",2,1,30,2)+b"\\xc0\\x0c"
+        additional=b"\\xc0\\x0c"+struct.pack("!HHIH",1,1,45,4)+bytes([192,0,2,1])
+        opt=b"\\0"+struct.pack("!HHIH",41,1232,0,0)
+        header=struct.pack("!6H",0x1234,0x8180,1,1,1,2)
+        packet=header+question+answer+authority+additional+opt
+        self.assertEqual(probe.dns_section_types(packet),{
+            "answer":[28],"authority":[2],"additional":[1,41]
+        })
+        with self.assertRaises(ValueError):
+            probe.dns_section_types(packet[:-1])
+
     def test_percentile(self):
         self.assertIsNone(m.percentile([], .95))
         self.assertEqual(m.percentile([50,10,20,30,40], .5),30)

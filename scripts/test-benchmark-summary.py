@@ -13,12 +13,12 @@ probe_spec.loader.exec_module(probe)
 class BenchmarkTests(unittest.TestCase):
     def test_dns_section_type_diagnostics(self):
         def name(value):
-            return b"".join(bytes([len(label)])+label.encode("ascii") for label in value.split("."))+b"\\0"
+            return b"".join(bytes([len(label)])+label.encode("ascii") for label in value.split("."))+b"\0"
         question=name("example.com")+struct.pack("!HH",28,1)
-        answer=b"\\xc0\\x0c"+struct.pack("!HHIH",28,1,60,16)+bytes(range(16))
-        authority=b"\\xc0\\x0c"+struct.pack("!HHIH",2,1,30,2)+b"\\xc0\\x0c"
-        additional=b"\\xc0\\x0c"+struct.pack("!HHIH",1,1,45,4)+bytes([192,0,2,1])
-        opt=b"\\0"+struct.pack("!HHIH",41,1232,0,0)
+        answer=b"\xc0\x0c"+struct.pack("!HHIH",28,1,60,16)+bytes(range(16))
+        authority=b"\xc0\x0c"+struct.pack("!HHIH",2,1,30,2)+b"\xc0\x0c"
+        additional=b"\xc0\x0c"+struct.pack("!HHIH",1,1,45,4)+bytes([192,0,2,1])
+        opt=b"\0"+struct.pack("!HHIH",41,1232,0,0)
         header=struct.pack("!6H",0x1234,0x8180,1,1,1,2)
         packet=header+question+answer+authority+additional+opt
         self.assertEqual(probe.dns_section_types(packet),{

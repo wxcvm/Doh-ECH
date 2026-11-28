@@ -1298,4 +1298,38 @@ binaryReplyOverride=null;
     binaryReplyOverride=null;
   }
 }
+// Domestic native HTTPS records use the same positive-only, TTL-aged cache.
+{
+  const base=question('native-cache.example.cn',65);
+  const path=daily+'&cnEcs=off';
+  const saved=Date.now;
+  const start=saved();
+  try {
+    Date.now=()=>start;
+    binaryReplyOverride=q=>{
+      const p=Buffer.from(q);
+      p.writeUInt16BE(0x8180,2);p.writeUInt16BE(1,6);
+      return Buffer.concat([p,nativeRR]);
+    };
+    const first=await cacheReq(path,base);
+    assert.equal(first.hit,null);
+    const before=wireBodies.length;
+    Date.now=()=>start+10000;
+    const repeat=Buffer.from(base);repeat.writeUInt16BE(0xabcd,0);
+    const second=await cacheReq(path,repeat);
+    assert.equal(second.hit,'DOMESTIC_HIT');
+    assert.equal(wireBodies.length,before);
+    assert.equal(second.packet.readUInt16BE(0),0xabcd);
+    assert.equal(second.packet.readUInt32BE(base.length+6),50);
+    const restored=Buffer.from(second.packet.subarray(base.length));
+    restored.writeUInt32BE(60,6);
+    assert.deepEqual(restored,nativeRR);
+    Date.now=()=>start+61000;
+    assert.equal((await cacheReq(path,base)).hit,null);
+    const negative=question('native-negative.example.cn',65);
+    binaryReplyOverride=q=>{const p=Buffer.from(q);p.writeUInt16BE(0x8180,2);return p;};
+    assert.equal((await cacheReq(path,negative)).hit,null);
+    assert.equal((await cacheReq(path,negative)).hit,null);
+  } finally {Date.now=saved;binaryReplyOverride=null;}
+}
 console.log('Doh-ECH smoke tests passed (including adaptive upstreams, Meta ECH, owner TTL and ECS)');

@@ -1359,7 +1359,17 @@ binaryReplyOverride=null;
     assert.equal(await status(cd),'bypass-query');
     const empty=question('cache-admission-empty.example.cn',1);
     binaryReplyOverride=q=>{const p=Buffer.from(q);p.writeUInt16BE(0x8180,2);return p;};
-    assert.equal(await status(empty),'reject-shape');
+    assert.equal(await status(empty),'reject-empty');
+    const ad=question('cache-admission-ad.example.cn',1);
+    binaryReplyOverride=q=>{const p=addressReply(q,q.length);p.writeUInt16BE(p.readUInt16BE(2)|0x0020,2);return p;};
+    assert.equal(await status(ad),'reject-ad');
+    const opt=question('cache-admission-opt.example.cn',1);
+    binaryReplyOverride=q=>{
+      const p=addressReply(q,q.length);
+      p.writeUInt16BE(p.readUInt16BE(10)+1,10);
+      return Buffer.concat([p,Buffer.from([0,0,41,4,208,0,0,0,0,0,0])]);
+    };
+    assert.equal(await status(opt),'reject-unrequested-opt');
   } finally {binaryReplyOverride=null;}
 }
 console.log('Doh-ECH smoke tests passed (including adaptive upstreams, Meta ECH, owner TTL and ECS)');

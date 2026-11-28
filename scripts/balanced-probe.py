@@ -57,6 +57,56 @@ def answer_addresses(data, offset, count, kind):
     return addresses
 
 
+def dns_section_types(data):
+    """Return RR type codes by DNS section without exposing record names or RDATA."""
+    if len(data) < 12:
+        raise ValueError("truncated DNS header")
+    qd, an, ns, ar = struct.unpack_from("!4H", data, 4)
+    offset = 12
+
+    def skip_name(pos):
+        while True:
+            if pos >= len(data):
+                raise ValueError("truncated DNS name")
+            size = data[pos]
+            pos += 1
+            if size & 0xc0 == 0xc0:
+                if pos >= len(data) or (((size & 0x3f) << 8) | data[pos]) >= len(data):
+                    raise ValueError("invalid DNS compression pointer")
+                return pos + 1
+            if size & 0xc0:
+                raise ValueError("invalid DNS label")
+            if size == 0:
+                return pos
+            if pos + size > len(data):
+                raise ValueError("truncated DNS label")
+            pos += size
+
+    for _ in range(qd):
+        offset = skip_name(offset)
+        if offset + 4 > len(data):
+            raise ValueError("truncated DNS question")
+        offset += 4
+
+    sections = {}
+    for name, count in (("answer", an), ("authority", ns), ("additional", ar)):
+        types = []
+        for _ in range(count):
+            offset = skip_name(offset)
+            if offset + 10 > len(data):
+                raise ValueError("truncated DNS record")
+            rrtype, _, _, length = struct.unpack_from("!HHIH", data, offset)
+            offset += 10
+            if offset + length > len(data):
+                raise ValueError("truncated DNS RDATA")
+            types.append(rrtype)
+            offset += length
+        sections[name] = types
+    if offset != len(data):
+        raise ValueError("trailing DNS bytes")
+    return sections
+
+
 def dns_probe(url, host, kind, timeout, method="POST"):
     packet = query(host, kind)
     # workers.dev rejects some default library user agents before Worker execution.
@@ -82,6 +132,7 @@ def dns_probe(url, host, kind, timeout, method="POST"):
     if len(data) < 12 or data[:2] != packet[:2]:
         raise ValueError("invalid DNS response")
     _, flags, qd, an, _, _ = struct.unpack("!6H", data[:12])
+    rr_types = dns_section_types(data)
     if not flags & 0x8000 or (flags & 0x7800) or qd != 1 or data[12:len(packet)] != packet[12:]:
         raise ValueError("DNS question mismatch")
     # A successful HTTP request can still carry SERVFAIL, NXDOMAIN or a truncated DNS
@@ -99,7 +150,7 @@ def dns_probe(url, host, kind, timeout, method="POST"):
         outcome = "dns_error"
     return {"ms": round((time.monotonic()-start)*1000, 2), "cache": cache,
             "route": route, "cache_status": cache_status, "outcome": outcome, "rcode_low4": rcode,
-            "truncated": bool(flags & 0x200), "answers": an,
+            "truncated": bool(flags & 0x200), "answers": an, "rr_types": rr_types,
             "addresses": answer_addresses(data, len(packet), an, kind) if outcome == "noerror" else []}
 
 

@@ -207,7 +207,10 @@ await check('balanced domestic routing and real wire ECS compatibility', async (
     assert.equal(hasEcsOption(packet),false,'injected ECS must not leak to the client');
     console.log(domain+' domestic A: '+result.answers.join(',')+'; no ECS: '+plain.answers.join(',')+'; TTL '+result.ttl);
   }
-  for(const type of [28,65]) await wire('/ech','www.taobao.com',type,'GET',{enhance:'balanced',cnEcs:'on',clientIp:'223.5.5.5'});
+  for(const type of [28,65]) {
+    const packet=await wire('/ech','www.taobao.com',type,'GET',{enhance:'balanced',cnEcs:'on',clientIp:'223.5.5.5'});
+    assert.equal(hasEcsOption(packet),false,'injected ECS must not leak for RR type '+type);
+  }
   assert.equal((await api('www.google.com','A',{enhance:'balanced',cnEcs:'on',clientIp:'223.5.5.5'})).policy,'balanced-international');
 });
 await check('domestic empty EDNS0 A queries and cache observations', async()=>{

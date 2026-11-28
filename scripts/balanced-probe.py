@@ -75,6 +75,7 @@ def dns_probe(url, host, kind, timeout, method="POST"):
     with urllib.request.urlopen(req, timeout=timeout) as response:
         data = response.read(65536)
         cache = response.headers.get("X-Cache")
+        cache_status = response.headers.get("X-DNS-Cache-Status")
         route = response.headers.get("X-DNS-Route")
         if response.headers.get_content_type() != "application/dns-message":
             raise ValueError("unexpected content type")
@@ -97,7 +98,7 @@ def dns_probe(url, host, kind, timeout, method="POST"):
     else:
         outcome = "dns_error"
     return {"ms": round((time.monotonic()-start)*1000, 2), "cache": cache,
-            "route": route, "outcome": outcome, "rcode_low4": rcode,
+            "route": route, "cache_status": cache_status, "outcome": outcome, "rcode_low4": rcode,
             "truncated": bool(flags & 0x200), "answers": an,
             "addresses": answer_addresses(data, len(packet), an, kind) if outcome == "noerror" else []}
 

@@ -1332,4 +1332,23 @@ binaryReplyOverride=null;
     assert.equal((await cacheReq(path,negative)).hit,null);
   } finally {Date.now=saved;binaryReplyOverride=null;}
 }
+// Cache admission diagnostics are fixed categories and do not expose query keys.
+{
+  const path=daily+'&cnEcs=off';
+  const base=question('cache-admission.example.cn',1);
+  async function status(body){
+    const response=await request(path,{method:'POST',headers:{'Content-Type':'application/dns-message'},body});
+    return response.headers.get('X-DNS-Cache-Status');
+  }
+  try {
+    binaryReplyOverride=q=>addressReply(q,q.length);
+    assert.equal(await status(base),'stored');
+    assert.equal(await status(base),'hit');
+    const cd=question('cache-admission-cd.example.cn',1);cd.writeUInt16BE(0x0110,2);
+    assert.equal(await status(cd),'bypass-query');
+    const empty=question('cache-admission-empty.example.cn',1);
+    binaryReplyOverride=q=>{const p=Buffer.from(q);p.writeUInt16BE(0x8180,2);return p;};
+    assert.equal(await status(empty),'reject-shape');
+  } finally {binaryReplyOverride=null;}
+}
 console.log('Doh-ECH smoke tests passed (including adaptive upstreams, Meta ECH, owner TTL and ECS)');

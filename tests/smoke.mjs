@@ -1268,4 +1268,227 @@ Date.now=()=>realNow()+61000;
 assert.equal((await cacheReq(daily,lruHot)).hit,null);
 Date.now=realNow;
 binaryReplyOverride=null;
-console.log('Doh-ECH smoke tests passed (including adaptive upstreams, Meta ECH, owner TTL and ECS)');
+// Keep A/AAAA on the conservative 100ms hedge; only cold domestic HTTPS
+// uses 50ms. A fast primary must not launch a duplicate upstream request.
+{
+  const savedTimer=globalThis.setTimeout;
+  const savedNow=Date.now;
+  const delays=[];
+  try {
+    Date.now=()=>savedNow()+86400000; // force every prior upstream-health sample stale
+    globalThis.setTimeout=(fn,ms,...args)=>{
+      delays.push(ms);
+      return savedTimer(fn,ms,...args);
+    };
+    binaryReplyOverride=q=>{
+      const p=Buffer.from(q);p.writeUInt16BE(0x8180,2);p.writeUInt16BE(1,6);
+      return Buffer.concat([p,nativeRR]);
+    };
+    const httpsStart=wireBodies.length;
+    const https=await cacheReq(daily+'&cnEcs=off',question('adaptive-hedge-https.example.cn',65));
+    assert.equal(https.packet.readUInt16BE(6),1);
+    assert.equal(wireBodies.length-httpsStart,1,'fast domestic HTTPS primary must not duplicate upstream fetch');
+    assert.ok(delays.includes(50),'cold domestic HTTPS uses the 50ms hedge');
+    delays.length=0;
+    binaryReplyOverride=q=>addressReply(q,q.length);
+    const start=wireBodies.length;
+    const result=await cacheReq(daily+'&cnEcs=off',question('adaptive-hedge.example.cn',1));
+    assert.equal(result.packet.readUInt16BE(6),1);
+    assert.equal(wireBodies.length-start,1,'fast domestic A primary must not duplicate upstream fetch');
+    assert.ok(delays.includes(100),'domestic A keeps the 100ms hedge');
+    delays.length=0;
+    binaryReplyOverride=q=>addressReply(q,q.length);
+    const intlStart=wireBodies.length;
+    const intl=await cacheReq(daily,question('adaptive-hedge.example.com',1));
+    assert.equal(intl.packet.readUInt16BE(6),1);
+    assert.equal(wireBodies.length-intlStart,1);
+    assert.ok(delays.includes(100),'international hedge remains unchanged');
+  } finally {
+    Date.now=savedNow;
+    globalThis.setTimeout=savedTimer;
+    binaryReplyOverride=null;
+  }
+}
+// Domestic native HTTPS records use the same positive-only, TTL-aged cache.
+{
+  const base=question('native-cache.example.cn',65);
+  const path=daily+'&cnEcs=off';
+  const saved=Date.now;
+  const start=saved();
+  try {
+    Date.now=()=>start;
+    binaryReplyOverride=q=>{
+      const p=Buffer.from(q);
+      p.writeUInt16BE(0x8180,2);p.writeUInt16BE(1,6);
+      return Buffer.concat([p,nativeRR]);
+    };
+    const first=await cacheReq(path,base);
+    assert.equal(first.hit,null);
+    const before=wireBodies.length;
+    Date.now=()=>start+10000;
+    const repeat=Buffer.from(base);repeat.writeUInt16BE(0xabcd,0);
+    const second=await cacheReq(path,repeat);
+    assert.equal(second.hit,'DOMESTIC_HIT');
+    assert.equal(wireBodies.length,before);
+    assert.equal(second.packet.readUInt16BE(0),0xabcd);
+    assert.equal(second.packet.readUInt32BE(base.length+6),50);
+    const restored=Buffer.from(second.packet.subarray(base.length));
+    restored.writeUInt32BE(60,6);
+    assert.deepEqual(restored,nativeRR);
+    Date.now=()=>start+61000;
+    assert.equal((await cacheReq(path,base)).hit,null);
+    const negative=question('native-negative.example.cn',65);
+    binaryReplyOverride=q=>{const p=Buffer.from(q);p.writeUInt16BE(0x8180,2);return p;};
+    assert.equal((await cacheReq(path,negative)).hit,null);
+    assert.equal((await cacheReq(path,negative)).hit,null);
+  } finally {Date.now=saved;binaryReplyOverride=null;}
+}
+// Cache admission diagnostics are fixed categories and do not expose query keys.
+{
+  const path=daily+'&cnEcs=off';
+  const base=question('cache-admission.example.cn',1);
+  async function fetchWire(body){
+    return request('/ech?'+path,{method:'POST',headers:{'Content-Type':'application/dns-message'},body});
+  }
+  async function status(body){
+    const response=await fetchWire(body);
+    return response.headers.get('X-DNS-Cache-Status');
+  }
+  try {
+    binaryReplyOverride=q=>addressReply(q,q.length);
+    assert.equal(await status(base),'stored');
+    assert.equal(await status(base),'hit');
+    const cd=question('cache-admission-cd.example.cn',1);cd.writeUInt16BE(0x0110,2);
+    assert.equal(await status(cd),'bypass-query');
+    const empty=question('cache-admission-empty.example.cn',1);
+    binaryReplyOverride=q=>{const p=Buffer.from(q);p.writeUInt16BE(0x8180,2);return p;};
+    assert.equal(await status(empty),'reject-empty');
+    const ad=question('cache-admission-ad.example.cn',1);
+    binaryReplyOverride=q=>{const p=addressReply(q,q.length);p.writeUInt16BE(p.readUInt16BE(2)|0x0020,2);return p;};
+    assert.equal(await status(ad),'reject-ad');
+    const opt=question('cache-admission-opt.example.cn',1);
+    binaryReplyOverride=q=>{
+      const p=addressReply(q,q.length);
+      p.writeUInt16BE(p.readUInt16BE(10)+1,10);
+      return Buffer.concat([p,Buffer.from([0,0,41,4,208,0,0,0,0,0,0])]);
+    };
+    const first=await fetchWire(opt);
+    const firstPacket=Buffer.from(await first.arrayBuffer());
+    assert.equal(first.headers.get('X-DNS-Cache-Status'),'stored');
+    assert.equal(firstPacket.readUInt16BE(10),0,'unrequested empty OPT is stripped from first response');
+    const second=await fetchWire(opt);
+    assert.equal(second.headers.get('X-Cache'),'DOMESTIC_HIT');
+    const secondPacket=Buffer.from(await second.arrayBuffer());
+    assert.equal(secondPacket.readUInt16BE(10),0,'cache hit preserves canonical no-OPT response');
+    const optData=question('cache-admission-opt-data.example.cn',1);
+    binaryReplyOverride=q=>{
+      const p=addressReply(q,q.length);
+      p.writeUInt16BE(1,10);
+      return Buffer.concat([p,Buffer.from([0,0,41,4,208,0,0,0,0,0,4,0,8,0,0])]);
+    };
+    assert.equal(await status(optData),'reject-opt-data');
+  } finally {binaryReplyOverride=null;}
+}
+// Positive responses with safe authority NS records are cached and all RR TTLs age.
+{
+  const path=daily+'&cnEcs=off';
+  const domain='cache-authority.example.cn';
+  const query=question(domain,1);
+  const realNow=Date.now, start=realNow();
+  try {
+    Date.now=()=>start;
+    binaryReplyOverride=q=>{
+      const p=addressReply(q,q.length);
+      p.writeUInt16BE(1,8);
+      return Buffer.concat([p,Buffer.from([0xc0,0x0c,0,2,0,1,0,0,0,60,0,2,0xc0,0x0c])]);
+    };
+    const first=await request('/ech?'+path,{method:'POST',headers:{'Content-Type':'application/dns-message'},body:query});
+    const firstPacket=Buffer.from(await first.arrayBuffer());
+    const nsTtlOffset=query.length+16+6;
+    assert.equal(first.headers.get('X-DNS-Cache-Status'),'stored');
+    assert.equal(firstPacket.readUInt32BE(nsTtlOffset),60);
+    Date.now=()=>start+5000;
+    const second=await request('/ech?'+path,{method:'POST',headers:{'Content-Type':'application/dns-message'},body:query});
+    const secondPacket=Buffer.from(await second.arrayBuffer());
+    assert.equal(second.headers.get('X-Cache'),'DOMESTIC_HIT');
+    assert.equal(secondPacket.readUInt32BE(query.length+6),55,'answer TTL ages on hit');
+    assert.equal(secondPacket.readUInt32BE(nsTtlOffset),55,'authority TTL ages on hit');
+  } finally {Date.now=realNow;binaryReplyOverride=null;}
+}
+// SOA-bounded negative caching is restricted to exact domestic AAAA/HTTPS queries.
+{
+  const path=daily+'&cnEcs=off';
+  const saved=Date.now,start=saved();
+  const name=value=>Buffer.concat([...value.split('.').map(label=>Buffer.concat([Buffer.from([label.length]),Buffer.from(label)])),Buffer.from([0])]);
+  const rr=(owner,type,ttl,rdata)=>{
+    const h=Buffer.alloc(10);h.writeUInt16BE(type,0);h.writeUInt16BE(1,2);h.writeUInt32BE(ttl,4);h.writeUInt16BE(rdata.length,8);
+    return Buffer.concat([owner,h,rdata]);
+  };
+  function reply(q,{zone='example.cn',minimum=20,soaTtl=90,cname=true,loop=false,code=0,bad=false}={}){
+    const p=Buffer.from(q);p.writeUInt16BE(0x8180|code,2);p.writeUInt16BE(cname?1:0,6);p.writeUInt16BE(1,8);p.writeUInt16BE(0,10);
+    const target=loop?Buffer.from([0xc0,0x0c]):name('alias.example.cn');
+    const soaFields=Buffer.alloc(20);soaFields.writeUInt32BE(minimum,16);
+    const data=Buffer.concat([name('ns.example.cn'),name('hostmaster.example.cn'),soaFields]);
+    return Buffer.concat([p,...(cname?[rr(Buffer.from([0xc0,0x0c]),5,60,target)]:[]),rr(name(zone),6,soaTtl,bad?data.subarray(0,-1):data)]);
+  }
+  async function read(q,params=path){
+    const response=await request('/ech?'+params,{method:'POST',headers:{'Content-Type':'application/dns-message'},body:q});
+    return {status:response.headers.get('X-DNS-Cache-Status'),packet:Buffer.from(await response.arrayBuffer())};
+  }
+  try{
+    Date.now=()=>start;
+    const q=question('negative-soa.example.cn',28);
+    binaryReplyOverride=b=>reply(b);
+    const first=await read(q);assert.equal(first.status,'negative-stored');
+    const before=wireBodies.length;
+    Date.now=()=>start+5000;
+    const next=Buffer.from(q);next.writeUInt16BE(0xabcd,0);
+    const hit=await read(next);assert.equal(hit.status,'negative-hit');
+    assert.equal(wireBodies.length,before);
+    assert.equal(hit.packet.readUInt16BE(0),0xabcd);
+    assert.equal(hit.packet.readUInt16BE(6),1);assert.equal(hit.packet.readUInt16BE(8),1);
+    assert.equal(hit.packet.readUInt32BE(q.length+6),55,'CNAME TTL ages');
+    const soaOffset=q.length+12+name('alias.example.cn').length+name('example.cn').length+4;
+    assert.equal(hit.packet.readUInt32BE(soaOffset),15,'SOA TTL bounded by MINIMUM and elapsed age');
+    Date.now=()=>start+20000;
+    assert.equal((await read(q)).status,'negative-stored','negative entry expires at SOA minimum');
+    const https=question('negative-https.example.cn',65);
+    binaryReplyOverride=b=>reply(b,{cname:false,minimum:120,soaTtl:80});
+    assert.equal((await read(https)).status,'negative-stored');
+    Date.now=()=>start+25000;
+    const capped=await read(https);assert.equal(capped.status,'negative-hit');
+    assert.equal(capped.packet.readUInt32BE(https.length+name('example.cn').length+4),25);
+    for(const [label,opts] of [['zone',{zone:'unrelated.cn'}],['loop',{loop:true}],['zero',{minimum:0}],['bad',{bad:true}],['nxdomain',{code:3}]]){
+      const probe=question('negative-'+label+'.example.cn',28);
+      binaryReplyOverride=b=>reply(b,opts);
+      assert.notEqual((await read(probe)).status,'negative-stored',label);
+      assert.notEqual((await read(probe)).status,'negative-hit',label);
+    }
+    binaryReplyOverride=b=>reply(b,{cname:false});
+    const intl=question('negative-intl.example.com',28);
+    assert.notEqual((await read(intl,daily)).status,'negative-stored');
+    const a=question('negative-a.example.cn',1);
+    assert.notEqual((await read(a)).status,'negative-stored');
+    // A cached non-ECS negative must not be reused for a mainland auto-ECS query.
+    const regional=question('negative-regional.example.cn',28);
+    binaryReplyOverride=b=>reply(b.subarray(0,regional.length),{cname:false});
+    assert.equal((await read(regional)).status,'negative-stored');
+    const regionalRead=async(country,ip)=>{
+      const req=new Request('https://resolver.example/ech?'+daily+'&cnEcs=auto',{
+        method:'POST',headers:{'Content-Type':'application/dns-message','CF-Connecting-IP':ip},body:regional});
+      Object.defineProperty(req,'cf',{value:{country}});
+      return worker.fetch(req,env,ctx);
+    };
+    const mainlandStart=wireBodies.length;
+    for(let i=0;i<2;i++){
+      const result=await regionalRead('CN','192.0.2.123');
+      assert.notEqual(result.headers.get('X-DNS-Cache-Status'),'negative-hit');
+      assert.notEqual(result.headers.get('X-DNS-Cache-Status'),'negative-stored');
+      assert.equal(result.headers.get('X-Cache'),null);
+      assert.equal(Buffer.from(await result.arrayBuffer()).readUInt16BE(10),0);
+    }
+    assert.ok(wireBodies.slice(mainlandStart).some(x=>x.body.subarray(-11).toString('hex')==='0008000700011800c00002'));
+    assert.equal((await regionalRead('US','192.0.2.123')).headers.get('X-DNS-Cache-Status'),'negative-hit');
+  } finally {Date.now=saved;binaryReplyOverride=null;}
+}
+console.log('Doh-ECH smoke tests passed (including record-type hedge, DNS cache TTL, authority aging, Meta ECH and ECS)');

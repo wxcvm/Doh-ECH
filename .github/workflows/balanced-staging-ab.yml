@@ -1,0 +1,96 @@
+name: Staging Balanced A-B comparison
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/balanced-staging-ab.yml'
+      - '_worker.js'
+      - 'scripts/balanced-probe.py'
+      - 'scripts/benchmark-summary.py'
+      - 'tests/live.mjs'
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+# This job probes the currently active staging version; upload the intended PR
+# Worker version to doh-ech-test before triggering the comparison.
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare same policy on staging and production
+        run: |
+          python3 scripts/balanced-probe.py --url 'https://doh-ech-test.shizuku2023.workers.dev/ech?enhance=balanced&cnEcs=off' --baseline-url 'https://doh-ech.shizuku2023.workers.dev/ech?enhance=balanced&cnEcs=off' --rounds 10 --timeout 5 --dns-only > staging-ab.json
+          python3 scripts/benchmark-summary.py staging-ab.json --markdown | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 scripts/benchmark-summary.py staging-ab.json > staging-ab-summary.json
+          python3 - <<'PY'
+          import json
+          rows=json.load(open('staging-ab-summary.json'))
+          overall={r['endpoint']:r for r in rows if r['host']=='all' and r['type']=='all'}
+          for endpoint in ('target','baseline'):
+              row=overall[endpoint]
+              assert row['samples']==180, row
+              assert not row['failures'], row
+          PY
+      - name: Report domestic and international latency separately
+        run: |
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import importlib.util, json
+          spec=importlib.util.spec_from_file_location('summary','scripts/benchmark-summary.py')
+          mod=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          rows=json.load(open('staging-ab.json'))['samples']
+          domestic={'www.baidu.com','www.bilibili.com','www.jd.com'}
+          print('| Group | Endpoint | RR type | Positive | NODATA | Missing RR | Failures | P50 ms | P95 ms | X-Cache H/M/U | Cache admission statuses |')
+          print('|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|')
+          for group in ('domestic','international'):
+              for kind in (None,1,28,65):
+                  selected=[r for r in rows if isinstance(r.get('type'),int)
+                      and (r['host'] in domestic)==(group=='domestic')
+                      and (kind is None or r['type']==kind)]
+                  for r in mod.summarize(selected):
+                      if r['host']!='all' or r['type']!='all': continue
+                      counts=f"{r['observed_hits']}/{r['observed_misses']}/{r['unknown_cache']}"
+                      admission=json.dumps(r['cache_admission'],sort_keys=True)
+                      print(f"| {group} | {r['endpoint']} | {kind or 'all'} | {r['positive']} | {r['nodata']} | {r['no_requested_rr']} | {r['failures']} | {r['p50_ms']} | {r['p95_ms']} | {counts} | {admission} |")
+          print("\\n### Domestic NODATA latency and negative cache")
+          print('| Endpoint | RR type | NODATA | P50 ms | P95 ms | Negative stored | Negative hits | Hit P50 ms |')
+          print('|---|---|---:|---:|---:|---:|---:|---:|')
+          for kind in (None,28,65):
+              selected=[r for r in rows if isinstance(r.get('type'),int) and r['host'] in domestic
+                  and (kind is None or r['type']==kind)]
+              for r in mod.summarize(selected):
+                  if r['host']!='all' or r['type']!='all': continue
+                  print(f"| {r['endpoint']} | {kind or 'all'} | {r['nodata']} | {r['nodata_p50_ms']} | {r['nodata_p95_ms']} | {r['negative_stored']} | {r['negative_hits']} | {r['negative_hit_p50_ms']} |")
+          from collections import Counter
+          print("\\n### DNS RR section types for target cache rejections")
+          print('| Group | Query type | Rejected samples | Answer RR types | Authority RR types | Additional RR types |')
+          print('|---|---:|---:|---|---|---|')
+          for group in ('domestic','international'):
+              for kind in (1,28,65):
+                  selected=[r for r in rows if r.get('endpoint')=='target' and r.get('type')==kind
+                      and (r['host'] in domestic)==(group=='domestic')
+                      and r.get('cache_status')=='reject-records']
+                  if not selected: continue
+                  counts={section:dict(Counter(t for r in selected for t in r.get('rr_types',{}).get(section,[])))
+                      for section in ('answer','authority','additional')}
+                  print(f"| {group} | {kind} | {len(selected)} | {json.dumps(counts['answer'],sort_keys=True)} | {json.dumps(counts['authority'],sort_keys=True)} | {json.dumps(counts['additional'],sort_keys=True)} |")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: staging-ab
+          path: |
+            staging-ab.json
+            staging-ab-summary.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate deployed staging DNS behavior
+        env:
+          DOH_ECH_TEST_URL: https://doh-ech-test.shizuku2023.workers.dev
+        run: node tests/live.mjs

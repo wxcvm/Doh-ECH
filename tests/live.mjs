@@ -36,6 +36,56 @@ function question(name, type = 1) {
   tail.writeUInt16BE(1, 3);
   return Buffer.concat([header, ...labels, tail]);
 }
+function hasEcsOption(packet) {
+  const v=new DataView(packet.buffer,packet.byteOffset,packet.byteLength), length=packet.byteLength;
+  function skipName(start) {
+    let cursor=start, end=null; const seen=new Set();
+    for(let steps=0;steps<128;steps++) {
+      if(cursor>=length||seen.has(cursor))throw new Error('invalid DNS name');
+      seen.add(cursor);
+      const size=packet[cursor];
+      if((size&0xc0)===0xc0) {
+        if(cursor+1>=length)throw new Error('truncated DNS pointer');
+        if(end===null)end=cursor+2;
+        cursor=((size&0x3f)<<8)|packet[cursor+1];
+      } else {
+        if(size&0xc0)throw new Error('invalid DNS label');
+        cursor++;
+        if(size===0)return end??cursor;
+        cursor+=size;
+        if(cursor>length)throw new Error('truncated DNS label');
+      }
+    }
+    throw new Error('DNS compression loop');
+  }
+  if(length<12)throw new Error('truncated DNS header');
+  let offset=12;
+  for(let i=0;i<v.getUint16(4);i++) {
+    offset=skipName(offset);
+    if(offset+4>length)throw new Error('truncated DNS question');
+    offset+=4;
+  }
+  const count=v.getUint16(6)+v.getUint16(8)+v.getUint16(10);
+  for(let i=0;i<count;i++) {
+    offset=skipName(offset);
+    if(offset+10>length)throw new Error('truncated DNS record');
+    const type=v.getUint16(offset), rdlength=v.getUint16(offset+8);
+    const start=offset+10,end=start+rdlength;
+    if(end>length)throw new Error('truncated DNS RDATA');
+    if(type===41) {
+      for(let p=start;p<end;) {
+        if(p+4>end)throw new Error('truncated EDNS option');
+        const code=v.getUint16(p), size=v.getUint16(p+2);
+        if(p+4+size>end)throw new Error('invalid EDNS option length');
+        if(code===8)return true;
+        p+=4+size;
+      }
+    }
+    offset=end;
+  }
+  if(offset!==length)throw new Error('trailing DNS bytes');
+  return false;
+}
 async function wire(path, name, type, method = 'POST', params = {}, expectedRcode = 0) {
   const body = question(name, type);
   const query = new URLSearchParams(params);
@@ -154,10 +204,13 @@ await check('balanced domestic routing and real wire ECS compatibility', async (
     const packet=await wire('/ech',domain,1,'POST',options);
     assert.ok(packet.readUInt16BE(6)>0);
     // Original test query has no OPT; injected ECS must not leak to the client.
-    assert.equal(packet.readUInt16BE(10),0);
+    assert.equal(hasEcsOption(packet),false,'injected ECS must not leak to the client');
     console.log(domain+' domestic A: '+result.answers.join(',')+'; no ECS: '+plain.answers.join(',')+'; TTL '+result.ttl);
   }
-  for(const type of [28,65]) await wire('/ech','www.taobao.com',type,'GET',{enhance:'balanced',cnEcs:'on',clientIp:'223.5.5.5'});
+  for(const type of [28,65]) {
+    const packet=await wire('/ech','www.taobao.com',type,'GET',{enhance:'balanced',cnEcs:'on',clientIp:'223.5.5.5'});
+    assert.equal(hasEcsOption(packet),false,'injected ECS must not leak for RR type '+type);
+  }
   assert.equal((await api('www.google.com','A',{enhance:'balanced',cnEcs:'on',clientIp:'223.5.5.5'})).policy,'balanced-international');
 });
 await check('domestic empty EDNS0 A queries and cache observations', async()=>{

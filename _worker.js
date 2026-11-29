@@ -237,24 +237,97 @@ function balancedCacheRead(cache,key,id) {
     for(const offset of entry.offsets)v.setUint32(offset,v.getUint32(offset)-age);
     return out;
 }
-function balancedCacheWrite(cache,key,packet,type,clientOpt,stored=Date.now()) {
-    if(!key || packet.byteLength>4096)return;
+function stripUnrequestedEmptyOpt(packet,clientOpt) {
+    if(clientOpt)return packet;
+    const p=inspectDnsWire(packet);
+    if(!p||p.optCount!==1||!p.opt)return packet;
+    const v=new DataView(packet);
+    // An empty OPT added by an upstream is not useful to a client that did not
+    // send EDNS. Strip only the sole, empty OPT; preserve any response options.
+    if(v.getUint16(10)!==1||p.opt.end!==packet.byteLength||p.opt.rdlength!==0||p.opt.ttl!==0)return packet;
+    const out=new Uint8Array(packet).slice(0,p.opt.start);
+    new DataView(out.buffer).setUint16(10,0);
+    return out.buffer;
+}
+// RFC 2308: cache only exact-query NODATA with a single enclosing SOA.
+// Conservative initial scope: domestic AAAA/HTTPS, no injected ECS, no errors,
+// no DNSSEC/EDNS options, no referrals or unrelated answer/authority records.
+function balancedNegativeEntry(packet,type,clientOpt,stored) {
+    const p=inspectDnsWire(packet,true),v=new DataView(packet);
+    if(!p || p.questions.length!==1 || p.questions[0].type!==type || p.questions[0].qclass!==1 ||
+       !(p.flags&0x8000) || (p.flags&0x7a2f))return null;
+    const an=v.getUint16(6),ns=v.getUint16(8),ar=v.getUint16(10);
+    if(ns!==1 || an>8 || ar>1)return null;
+    if(ar && (!clientOpt || p.optCount!==1 || !p.opt || p.opt.rdlength!==0 || p.opt.ttl!==0 || p.opt.end!==packet.byteLength))return null;
+    const answers=p.records.slice(0,an),soa=p.records[an];
+    if(!soa || soa.type!==6 || soa.rrclass!==1 || !Number.isInteger(soa.minimum))return null;
+    let target=p.questions[0].key;
+    const seen=new Set([target]),remaining=[...answers];
+    while(remaining.length){
+        const i=remaining.findIndex(r=>r.owner===target && r.type===5 && r.rrclass===1 && r.target);
+        if(i<0)return null;
+        const [r]=remaining.splice(i,1);
+        target=r.target;
+        if(seen.has(target))return null;
+        seen.add(target);
+    }
+    const zone=JSON.parse(soa.owner),name=JSON.parse(target);
+    if(!zone.length || zone.length>name.length || !zone.every((label,i)=>label===name[name.length-zone.length+i]))return null;
+    const records=[...answers,soa];
+    const ttl=Math.min(30,soa.minimum,...records.map(r=>r.ttl>=0x80000000?0:r.ttl));
+    if(!ttl)return null;
+    const copy=packet.slice(0);
+    // Bound downstream negative lifetime as well as local retention.
+    new DataView(copy).setUint32(soa.ttlOffset,ttl);
+    return {packet:copy,stored,ttl,offsets:records.map(r=>r.ttlOffset),negative:true};
+}
+function balancedCacheWrite(cache,key,packet,type,clientOpt,stored=Date.now(),allowNegative=false) {
+    if(!key)return 'bypass-query';
+    if(packet.byteLength>4096)return 'reject-size';
     const p=inspectDnsWire(packet),v=new DataView(packet);
-    if(!p || (p.flags&0x022f) || !v.getUint16(6) || v.getUint16(8))return;
-    const ar=v.getUint16(10),opt=p.opt;
-    // Preserve a native empty OPT only for the matching EDNS query. Never cache
-    // response-specific options or age the OPT pseudo-record's flags as a TTL.
-    if(ar>1 || (ar===1 && (!clientOpt || !opt || opt.end!==packet.byteLength ||
-        opt.rdlength!==0 || opt.ttl!==0)))return;
-    const records=p.records.slice(0,v.getUint16(6));
-    if(!records.some(r=>r.type===type) || records.some(r=>!(type===65?[5,65]:[1,5,28]).includes(r.type)))return;
+    if(!p)return 'reject-parse';
+    // Keep AD responses out of this short-lived cache: without DNSSEC records
+    // we cannot prove that the signature remains valid for the cached lifetime.
+    if(p.flags&0x0200)return 'reject-truncated';
+    if(p.flags&0x0020)return 'reject-ad';
+    if(p.flags&0x000f)return 'reject-rcode';
+    const an=v.getUint16(6),ns=v.getUint16(8),ar=v.getUint16(10);
+    if(allowNegative && [28,65].includes(type) && !p.records.slice(0,an).some(r=>r.type===type)) {
+        const negative=balancedNegativeEntry(packet,type,clientOpt,stored);
+        if(negative){
+            cache.delete(key);if(cache.size>=512)cache.delete(cache.keys().next().value);
+            cache.set(key,negative);return 'negative-stored';
+        }
+    }
+    if(!an)return 'reject-empty';
+    const answerRecords=p.records.slice(0,an);
+    const authorityRecords=p.records.slice(an,an+ns);
+    const additionalRecords=p.records.slice(an+ns),opt=p.opt;
+    // Cache only conventional delegation metadata; age every retained RRset.
+    if(authorityRecords.some(r=>![2,6].includes(r.type)))return 'reject-authority-type';
+    const optRecords=additionalRecords.filter(r=>r.type===41);
+    const otherAdditional=additionalRecords.filter(r=>r.type!==41);
+    if(optRecords.length>1)return 'reject-opt-count';
+    if(optRecords.length===1) {
+        if(!opt)return 'reject-opt-shape';
+        if(opt.rdlength!==0)return 'reject-opt-data';
+        if(opt.ttl!==0)return 'reject-opt-flags';
+        if(otherAdditional.length)return 'reject-opt-with-additional';
+        if(!clientOpt)return 'reject-unrequested-opt';
+    }
+    if(otherAdditional.some(r=>![1,28].includes(r.type)))return 'reject-additional-type';
+    const allowedAnswers=type===65?[5,65]:[1,5,28];
+    if(!answerRecords.some(r=>r.type===type) || answerRecords.some(r=>!allowedAnswers.includes(r.type)))return 'reject-records';
+    // Age answer, authority and glue TTLs together; never treat OPT flags as TTL.
+    const records=[...answerRecords,...authorityRecords,...otherAdditional];
     // RFC 2181 section 8: TTLs with the high bit set are treated as zero.
     const ttl=Math.min(300,...records.map(r=>r.ttl>=0x80000000?0:r.ttl));
-    if(!ttl)return;
+    if(!ttl)return 'reject-ttl';
     // Replacing an existing entry must not evict an unrelated hot name.
     cache.delete(key);
     if(cache.size>=512)cache.delete(cache.keys().next().value);
     cache.set(key,{packet:packet.slice(0),stored,ttl,offsets:records.map(r=>r.ttlOffset)});
+    return 'stored';
 }
 async function forwardBalanced(rawBuffer, domain, config, clientIP) {
     const domestic=balancedDomestic(domain),group=domestic?'domestic':'international',start=Date.now(),m=runtimeMetrics.routing;
@@ -271,7 +344,8 @@ async function forwardBalancedCore(rawBuffer, domain, config, clientIP, domestic
     const ecs=domestic?balancedEcsIP(config,clientIP):'';
     const parsed=inspectDnsWire(rawBuffer);
     const cache=domestic?domesticWireCache:internationalWireCache;
-    const key=balancedCacheKey(rawBuffer,ecsPrefix(ecs)||'none',parsed,domestic?[1,28]:[1,28,65]);
+    // Cache native positive HTTPS records under the same exact wire/ECS key as addresses.
+    const key=balancedCacheKey(rawBuffer,ecsPrefix(ecs)||'none',parsed,[1,28,65]);
     const id=new DataView(rawBuffer).getUint16(0);
     let hit=key&&balancedCacheRead(cache,key,id);
     const pendingKey=key&&(domestic?'cn|':'intl|')+key;
@@ -286,12 +360,12 @@ async function forwardBalancedCore(rawBuffer, domain, config, clientIP, domestic
     }
     const c=runtimeMetrics.cache[domestic?'domestic':'international'];
     if(!key)c.bypasses++;else if(hit)c.hits++;else c.misses++;
-    if(hit)return dnsResponse(hit,{'X-Cache':domestic?'DOMESTIC_HIT':'INTERNATIONAL_HIT'});
+    if(hit)return dnsResponse(hit,{'X-Cache':domestic?'DOMESTIC_HIT':'INTERNATIONAL_HIT','X-DNS-Cache-Status':cache.get(key)?.negative?'negative-hit':'hit'});
     // Track every active upstream attempt, including callers that timed out waiting.
     // Otherwise the first caller can clear the marker while a second is still fetching.
     if(pendingKey)balancedPending.set(pendingKey,(balancedPending.get(pendingKey)||0)+1);
     try {
-    // Native HTTPS records need complete replies; only ordinary international queries are cacheable.
+    // Native HTTPS records need complete replies; only ordinary positive queries are cacheable.
     const preferRecord=!!key || !!balancedCacheKey(rawBuffer,'none',parsed,[65]);
     const type=key?parsed.questions[0].type:0;
     const clientOpt=!!parsed?.opt;
@@ -302,20 +376,21 @@ async function forwardBalancedCore(rawBuffer, domain, config, clientIP, domestic
             const result=await forwardQuery(injection.body,BALANCED_CN_WIRE,preferRecord,injection);
             const candidate=await result.arrayBuffer();
             const packet=(new DataView(candidate).getUint16(2)&15)===2?null:candidate;
-            if(packet) {runtimeMetrics.ecs.wireAccepted++;balancedCacheWrite(cache,key,packet,type,clientOpt);return dnsResponse(packet);}
+            if(packet) {runtimeMetrics.ecs.wireAccepted++;const status=balancedCacheWrite(cache,key,packet,type,clientOpt);return dnsResponse(packet,{'X-DNS-Cache-Status':status});}
             runtimeMetrics.ecs.wireRetries++;
         }
     }
     const result = await forwardQuery(rawBuffer, domestic ? BALANCED_CN_WIRE : BALANCED_INTL_WIRE,preferRecord);
-    const packet = await result.arrayBuffer();
-    if (domestic && (new DataView(packet).getUint16(2) & 15) === 2) {
+    const upstreamPacket = await result.arrayBuffer();
+    if (domestic && (new DataView(upstreamPacket).getUint16(2) & 15) === 2) {
         runtimeMetrics.routing.fallback++;
         const fallback = await forwardQuery(rawBuffer, BALANCED_INTL_WIRE,preferRecord);
-        return dnsResponse(await fallback.arrayBuffer(),{'X-DNS-Route':'domestic_fallback'});
+        return dnsResponse(await fallback.arrayBuffer(),{'X-DNS-Route':'domestic_fallback','X-DNS-Cache-Status':'bypass-fallback'});
     }
+    const packet=stripUnrequestedEmptyOpt(upstreamPacket,clientOpt);
     // Do not cache a no-ECS retry under a personalized ECS key, or an international fallback.
-    if(!ecs)balancedCacheWrite(cache,key,packet,type,clientOpt);
-    return dnsResponse(packet);
+    const status=!ecs?balancedCacheWrite(cache,key,packet,type,clientOpt,Date.now(),domestic):'bypass-ecs-retry';
+    return dnsResponse(packet,{'X-DNS-Cache-Status':status});
     } finally {
         if(pendingKey) {
             const remaining=balancedPending.get(pendingKey)-1;
@@ -1929,7 +2004,7 @@ function isUsableDnsJson(data, type, requestedName) {
 // Fast valid answers avoid unnecessary subrequests; a slow/failing or incomplete answer
 // immediately or after a short hedge launches the next resolver.
 const upstreamHealth = new Map();
-function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) => a ?? b) {
+function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) => a ?? b, queryType = 0) {
     const now = Date.now();
     const key = url => kind + ':' + url;
     const score = url => {
@@ -1938,6 +2013,18 @@ function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) 
         return h.latency + h.failures * 250;
     };
     const ordered = [...endpoints].sort((a, b) => score(a) - score(b));
+    // Only domestic HTTPS/SVCB receives the earlier latency hedge: the staging
+    // A/B showed mixed A/AAAA tails but a repeatable HTTPS tail improvement.
+    // Keep A/AAAA at 100ms unless the primary has recent failures.
+    const domesticWire = kind === 'wire' && endpoints === BALANCED_CN_WIRE;
+    const hedgeDelay = url => {
+        const h = upstreamHealth.get(key(url));
+        if (!domesticWire) return 100;
+        if (!h || now < h.updated || now - h.updated > 60_000) return queryType === 65 ? 50 : 100;
+        if (h.failures) return 25;
+        if (queryType !== 65) return 100;
+        return Math.max(25, Math.min(100, Math.round(100 - h.latency / 2)));
+    };
     return new Promise((resolve, reject) => {
         let next = 0, pending = 0, timer = null, done = false, fallback = null;
         function finish(value, error) {
@@ -1979,7 +2066,7 @@ function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) 
                 if (next < ordered.length) launch();
                 else if (!pending) finish(fallback, fallback ? null : new Error('all upstreams failed'));
             });
-            if (next < ordered.length) timer = setTimeout(launch, 100);
+            if (next < ordered.length) timer = setTimeout(launch, hedgeDelay(url));
         }
         if (!ordered.length) finish(null, new Error('no upstreams'));
         else launch();
@@ -2402,7 +2489,7 @@ function createMultiAnsResponse(id, qn, qt, rds, ttl = 3600, echoEdns = false, r
  */
 // Validate section boundaries and compression before trusting upstream wire data.
 // RDATA remains opaque so unknown record types can still be forwarded unchanged.
-function inspectDnsWire(buffer) {
+function inspectDnsWire(buffer, details = false) {
     try {
         const bytes = new Uint8Array(buffer);
         const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -2446,10 +2533,19 @@ function inspectDnsWire(buffer) {
         let opt=null,optCount=0;const records=[];
         for (let i = 0; i < recordCount; i++) {
             const start=offset;
-            offset = readName(offset).end;
+            const owner = readName(offset);
+            offset = owner.end;
             if (offset + 10 > bytes.length) return null;
             const rdlength = view.getUint16(offset + 8);
-            records.push({type:view.getUint16(offset),ttl:view.getUint32(offset+4),ttlOffset:offset+4});
+            const record={type:view.getUint16(offset),ttl:view.getUint32(offset+4),ttlOffset:offset+4};
+            if(details){
+                record.owner=owner.key;record.rrclass=view.getUint16(offset+2);
+                const begin=offset+10,end=begin+rdlength;
+                if(end>bytes.length)return null;
+                if(record.type===5){const target=readName(begin);if(target.end!==end)return null;record.target=target.key;}
+                if(record.type===6){const mname=readName(begin);if(mname.end>=end)return null;const rname=readName(mname.end);if(rname.end+20!==end)return null;record.minimum=view.getUint32(end-4);}
+            }
+            records.push(record);
             if(view.getUint16(offset)===41 && i>=view.getUint16(6)+view.getUint16(8) && bytes[start]===0) {
                 opt={start,dataStart:offset+10,end:offset+10+rdlength,rdlength,ttl:view.getUint32(offset+4)};
                 optCount++;
@@ -2534,7 +2630,8 @@ async function forwardQuery(body, upstreams = UPSTREAM_DNS_LIST, preferRecord = 
     try {
         const selected=await raceUpstreams(upstreams, 'wire', requestUpstream,
             value=>!preferRecord || value.rank===3,
-            (a,b)=>!a || b.rank>a.rank?b:a);
+            (a,b)=>!a || b.rank>a.rank?b:a,
+            parsedQuery?.questions?.length===1 ? parsedQuery.questions[0].type : 0);
         return selected.response;
     } catch {
         // Do not turn a 503 HTML page into HTTP 200 application/dns-message.

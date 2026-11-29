@@ -7,6 +7,7 @@ on:
       - 'tests/**'
       - 'scripts/direct-probe.py'
       - 'scripts/*quota.py'
+      - 'scripts/*benchmark-summary.py'
       - 'scripts/*global-dns-summary.py'
       - 'scripts/benchmark-balanced.mjs'
       - 'scripts/dns-benchmark-status.mjs'
@@ -21,6 +22,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -41,3 +44,11 @@ jobs:
         run: |
           python3 scripts/test-global-dns-summary.py
           python3 scripts/test-worker-quota.py
+
+      - name: Test DNS latency summary
+        run: python3 scripts/test-benchmark-summary.py
+
+      - name: Compare upstream fetch counts against verified production source (offline)
+        run: |
+          git show 20e265bae2d0f253d00f9dabff3fcf7c803c8b2f:_worker.js > "$RUNNER_TEMP/doh-baseline.mjs"
+          node --experimental-default-type=module tests/cache-resource-ab.mjs "$RUNNER_TEMP/doh-baseline.mjs"

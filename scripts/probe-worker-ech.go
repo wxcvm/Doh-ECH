@@ -7,6 +7,7 @@ import (
  "crypto/rand"
  "crypto/sha256"
  "crypto/tls"
+ "encoding/base64"
  "encoding/binary"
  "encoding/hex"
  "encoding/json"
@@ -14,6 +15,7 @@ import (
  "io"
  "net"
  "net/http"
+ "net/url"
  "os"
  "strings"
  "time"
@@ -54,6 +56,7 @@ func echConfig(p,q []byte,host string)([]byte,error){
  }
  off:=len(q)
  var found []byte
+ var observed []string
  for i:=0;i<int(binary.BigEndian.Uint16(p[6:8]));i++{
   owner,next,err:=dnsName(p,off);if err!=nil{return nil,err};off=next
   if off+10>len(p){return nil,fmt.Errorf("truncated RR")}
@@ -64,13 +67,17 @@ func echConfig(p,q []byte,host string)([]byte,error){
    if n<3{return nil,fmt.Errorf("short HTTPS RR")}
    // Only ServiceMode at the queried host with the root target. Do not
    // follow aliases or silently select a different service endpoint.
-   if binary.BigEndian.Uint16(p[off:])>0&&p[off+2]==0{
+   priority:=binary.BigEndian.Uint16(p[off:]);target,_,targetErr:=dnsName(p,off+2)
+   if targetErr!=nil{return nil,targetErr}
+   observed=append(observed,fmt.Sprintf("HTTPS owner=%s priority=%d target=%q",owner,priority,target))
+   if priority>0&&p[off+2]==0{
     k:=off+3;last:=-1
     for k<end{
      if k+4>end{return nil,fmt.Errorf("truncated SvcParam")}
      key,size:=int(binary.BigEndian.Uint16(p[k:])),int(binary.BigEndian.Uint16(p[k+2:]))
      k+=4;if key<=last||k+size>end{return nil,fmt.Errorf("invalid SvcParam")}
      last=key
+     observed=append(observed,fmt.Sprintf("key=%d len=%d",key,size))
      if key==5{
       if size<3||int(binary.BigEndian.Uint16(p[k:]))!=size-2{return nil,fmt.Errorf("invalid ECHConfigList length")}
       if found!=nil&&!bytes.Equal(found,p[k:k+size]){return nil,fmt.Errorf("ambiguous ECH configurations")}
@@ -82,7 +89,7 @@ func echConfig(p,q []byte,host string)([]byte,error){
   }
   off=end
  }
- if found==nil{return nil,fmt.Errorf("no matching ServiceMode ECH record")}
+ if found==nil{return nil,fmt.Errorf("no matching ServiceMode ECH record; ANCOUNT=%d; %s",binary.BigEndian.Uint16(p[6:8]),strings.Join(observed,"; "))}
  return found,nil
 }
 type result struct{
@@ -92,6 +99,24 @@ type result struct{
  Verified bool `json:"verified"`
  ConfigSHA256 string `json:"config_sha256,omitempty"`
  Error string `json:"error,omitempty"`
+ JSONDiagnostic string `json:"json_diagnostic,omitempty"`
+}
+// Cross-check JSON only on a wire extraction failure. Never use JSON as
+// a replacement for the advertised wire configuration or print raw configs.
+func jsonDiagnostic(client *http.Client,endpoint,host string)string{
+ query:=url.Values{"domain":{host},"type":{"HTTPS"},"enhance":{"off"}}
+ resp,err:=client.Get(endpoint+"/api/query?"+query.Encode());if err!=nil{return "JSON request failed: "+err.Error()}
+ defer resp.Body.Close()
+ if resp.StatusCode!=200{return fmt.Sprintf("JSON status=%d",resp.StatusCode)}
+ var d struct{ ECH string `json:"ech"`; Source string `json:"echSource"`; TTL int `json:"ttl"` }
+ if err=json.NewDecoder(io.LimitReader(resp.Body,65536)).Decode(&d);err!=nil{return "JSON decode failed: "+err.Error()}
+ if d.ECH==""{return fmt.Sprintf("ECH absent source=%s ttl=%d",d.Source,d.TTL)}
+ quoted:=strings.HasPrefix(d.ECH,"\"")&&strings.HasSuffix(d.ECH,"\"")
+ normalized:=strings.Trim(d.ECH,"\"")
+ normalized=strings.NewReplacer("-","+","_","/").Replace(normalized)
+ decoded,e:=base64.RawStdEncoding.DecodeString(strings.TrimRight(normalized,"="))
+ valid:=e==nil&&len(decoded)>2&&int(binary.BigEndian.Uint16(decoded))==len(decoded)-2
+ return fmt.Sprintf("ECH present quoted=%t decoded-list-valid=%t source=%s ttl=%d",quoted,valid,d.Source,d.TTL)
 }
 func probe(endpoint,host string) (r result){
  r.Endpoint=endpoint;r.Host=host
@@ -105,7 +130,10 @@ func probe(endpoint,host string) (r result){
  if resp.StatusCode!=200||!strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")),"application/dns-message"){return fail(fmt.Errorf("unexpected DoH HTTP status or content type: %d",resp.StatusCode))}
  packet,err:=io.ReadAll(io.LimitReader(resp.Body,65536));if err!=nil{return fail(err)}
  if len(packet)>65535{return fail(fmt.Errorf("oversize DNS response"))}
- config,err:=echConfig(packet,q,host);if err!=nil{return fail(err)}
+ config,err:=echConfig(packet,q,host);if err!=nil{
+  r.JSONDiagnostic=jsonDiagnostic(client,endpoint,host)
+  return fail(err)
+ }
  r.DNSConfig=true;sum:=sha256.Sum256(config);r.ConfigSHA256=hex.EncodeToString(sum[:])
  // Do not accept retry configs or fall back to plain TLS. Use system DNS
  // for the TCP connection; this tests the ECH config, not Worker IP hints.
@@ -127,7 +155,7 @@ func main(){
  for _,endpoint:=range endpoints{
   for _,host:=range hosts{
    r:=probe(endpoint,host);results=append(results,r)
-   fmt.Printf("%s %s DNSConfig=%t ECHAccepted=%t error=%s\n",endpoint,host,r.DNSConfig,r.Verified,r.Error)
+   fmt.Printf("%s %s DNSConfig=%t ECHAccepted=%t error=%s json=%s\n",endpoint,host,r.DNSConfig,r.Verified,r.Error,r.JSONDiagnostic)
   }
  }
  data,err:=json.MarshalIndent(results,"","  ");if err!=nil{panic(err)}

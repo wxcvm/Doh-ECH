@@ -2225,7 +2225,7 @@ function parseSvcParamsFromData(dataStr) {
     }
     // DNS presentation-format SvcParam values may be quoted (notably ECHConfigList).
     // Tokenize quoted strings as one value, then decode DNS presentation escapes.
-    const tokens = dataStr.match(/(?:[^\\s"]+|" (?:\\\\.|[^"])*")+/g) || [];
+    const tokens = dataStr.match(/(?:[^\s"]+|"(?:\\.|[^"])*")+/g) || [];
     const params = [];
     for (let i = 2; i < tokens.length; i++) {
         const eqIdx = tokens[i].indexOf('=');
@@ -2236,9 +2236,9 @@ function parseSvcParamsFromData(dataStr) {
             if (val.length < 2 || !val.endsWith('"')) continue;
             let decoded = '';
             for (let j = 1; j < val.length - 1; j++) {
-                if (val[j] === '\\\\') {
+                if (val[j] === '\\') {
                     const digits = val.slice(j + 1, j + 4);
-                    if (/^\\d{3}$/.test(digits)) {
+                    if (/^\d{3}$/.test(digits)) {
                         const byte = Number(digits);
                         if (byte > 255) { decoded = ''; break; }
                         decoded += String.fromCharCode(byte);

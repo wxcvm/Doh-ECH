@@ -2235,27 +2235,29 @@ function parseSvcParamsFromData(dataStr) {
         if (val.startsWith('"')) {
             if (val.length < 2 || !val.endsWith('"')) continue;
             let decoded = '';
+            let valid = true;
             for (let j = 1; j < val.length - 1; j++) {
                 if (val[j] === '\\') {
                     const digits = val.slice(j + 1, j + 4);
                     if (/^\d{3}$/.test(digits)) {
                         const byte = Number(digits);
-                        if (byte > 255) { decoded = ''; break; }
+                        if (byte > 255) { valid = false; break; }
                         decoded += String.fromCharCode(byte);
                         j += 3;
                     } else if (j + 1 < val.length - 1) {
                         decoded += val[++j];
                     } else {
-                        decoded = '';
+                        valid = false;
                         break;
                     }
                 } else if (val[j] === '"') {
-                    decoded = '';
+                    valid = false;
                     break;
                 } else {
                     decoded += val[j];
                 }
             }
+            if (!valid) continue;
             val = decoded;
         } else if (val.includes('"')) {
             continue;

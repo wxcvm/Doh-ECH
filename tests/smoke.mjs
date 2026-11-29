@@ -412,7 +412,7 @@ const quotedEch = await apiAnswer('cloudflare.com', 'HTTPS', 'enhance=off&ech=qu
 assert.equal(quotedEch.ech, 'AAECAw==', 'quoted ECHConfigList must be unwrapped before JSON output');
 assert.equal(quotedEch.alpn, 'h3,h2', 'configured ALPN policy must continue to override upstream ALPN');
 const quotedWire = await wireAnswer('cloudflare.com', 65, 'enhance=off&ech=quoted-ech.example');
-assert.ok(quotedWire.includes(Buffer.from('00050003010203', 'hex')),
+assert.ok(quotedWire.includes(Buffer.from('0005000400010203', 'hex')),
   'quoted upstream ECHConfigList must be encoded into the DNS HTTPS wire response');
 // RFC3597 HTTPS RDATA must have the declared number of complete hex octets.
 // Never manufacture an ECH key from truncated or non-hex bytes.

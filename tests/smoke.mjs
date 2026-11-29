@@ -410,7 +410,7 @@ const ech = await apiAnswer('cloudflare.com', 'HTTPS', 'enhance=off&ech=ech-race
 assert.equal(ech.ech, 'AAECAw==', 'ECH lookup must prefer a record that actually contains ECH');
 const quotedEch = await apiAnswer('cloudflare.com', 'HTTPS', 'enhance=off&ech=quoted-ech.example');
 assert.equal(quotedEch.ech, 'AAECAw==', 'quoted ECHConfigList must be unwrapped before JSON output');
-assert.equal(quotedEch.alpn, 'h2,h3', 'quoted ALPN SvcParam must be parsed as one value');
+assert.equal(quotedEch.alpn, 'h3,h2', 'configured ALPN policy must continue to override upstream ALPN');
 const quotedWire = await wireAnswer('cloudflare.com', 65, 'enhance=off&ech=quoted-ech.example');
 assert.ok(quotedWire.includes(Buffer.from('00050003010203', 'hex')),
   'quoted upstream ECHConfigList must be encoded into the DNS HTTPS wire response');

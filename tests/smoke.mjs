@@ -85,6 +85,10 @@ globalThis.fetch = async (input, init = {}) => {
       return Response.json({ Status: 0, Question: [{ name: name + '.', type }],
         Answer: [{ name, type, TTL: 42, data: '1 . alpn=h2 ech=AAECAw==' }] });
     }
+    if (name === 'quoted-ech.example' && type === 65) {
+      return Response.json({ Status: 0, Question: [{ name: name + '.', type }],
+        Answer: [{ name, type, TTL: 42, data: '1 . alpn="h2,h3" ech="AAECAw=="' }] });
+    }
     if (name === 'owner.example' && type === 1) {
       const ecs = url.searchParams.get('edns_client_subnet');
       const ips = ecs === '192.0.2.0/24' ? ['104.16.1.1'] :
@@ -404,6 +408,12 @@ for (const [name, rcode] of [['missing.example.cn',3], ['failure.example.cn',2]]
 }
 const ech = await apiAnswer('cloudflare.com', 'HTTPS', 'enhance=off&ech=ech-race.example');
 assert.equal(ech.ech, 'AAECAw==', 'ECH lookup must prefer a record that actually contains ECH');
+const quotedEch = await apiAnswer('cloudflare.com', 'HTTPS', 'enhance=off&ech=quoted-ech.example');
+assert.equal(quotedEch.ech, 'AAECAw==', 'quoted ECHConfigList must be unwrapped before JSON output');
+assert.equal(quotedEch.alpn, 'h3,h2', 'configured ALPN policy must continue to override upstream ALPN');
+const quotedWire = await wireAnswer('cloudflare.com', 65, 'enhance=off&ech=quoted-ech.example');
+assert.ok(quotedWire.includes(Buffer.from('0005000400010203', 'hex')),
+  'quoted upstream ECHConfigList must be encoded into the DNS HTTPS wire response');
 // RFC3597 HTTPS RDATA must have the declared number of complete hex octets.
 // Never manufacture an ECH key from truncated or non-hex bytes.
 assert.equal((await apiAnswer('cloudflare.com','HTTPS',

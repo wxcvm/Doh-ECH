@@ -2223,12 +2223,46 @@ function parseSvcParamsFromData(dataStr) {
             return [];
         }
     }
-    // 可读格式
+    // DNS presentation-format SvcParam values may be quoted (notably ECHConfigList).
+    // Tokenize quoted strings as one value, then decode DNS presentation escapes.
+    const tokens = dataStr.match(/(?:[^\s"]+|"(?:\\.|[^"])*")+/g) || [];
     const params = [];
-    for (let i = 2; i < parts.length; i++) {
-        const eqIdx = parts[i].indexOf('=');
+    for (let i = 2; i < tokens.length; i++) {
+        const eqIdx = tokens[i].indexOf('=');
         if (eqIdx === -1) continue;
-        params.push({ key: parts[i].substring(0, eqIdx), val: parts[i].substring(eqIdx + 1) });
+        const key = tokens[i].substring(0, eqIdx);
+        let val = tokens[i].substring(eqIdx + 1);
+        if (val.startsWith('"')) {
+            if (val.length < 2 || !val.endsWith('"')) continue;
+            let decoded = '';
+            let valid = true;
+            for (let j = 1; j < val.length - 1; j++) {
+                if (val[j] === '\\') {
+                    const digits = val.slice(j + 1, j + 4);
+                    if (/^\d{3}$/.test(digits)) {
+                        const byte = Number(digits);
+                        if (byte > 255) { valid = false; break; }
+                        decoded += String.fromCharCode(byte);
+                        j += 3;
+                    } else if (j + 1 < val.length - 1) {
+                        decoded += val[++j];
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                } else if (val[j] === '"') {
+                    valid = false;
+                    break;
+                } else {
+                    decoded += val[j];
+                }
+            }
+            if (!valid) continue;
+            val = decoded;
+        } else if (val.includes('"')) {
+            continue;
+        }
+        params.push({ key, val });
     }
     return params;
 }

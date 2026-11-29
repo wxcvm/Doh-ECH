@@ -8,6 +8,10 @@ on:
       - 'scripts/balanced-probe.py'
       - 'scripts/benchmark-summary.py'
       - 'tests/live.mjs'
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 # This job probes the currently active staging version; upload the intended PR

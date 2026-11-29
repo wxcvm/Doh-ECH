@@ -1469,6 +1469,26 @@ binaryReplyOverride=null;
     assert.notEqual((await read(intl,daily)).status,'negative-stored');
     const a=question('negative-a.example.cn',1);
     assert.notEqual((await read(a)).status,'negative-stored');
+    // A cached non-ECS negative must not be reused for a mainland auto-ECS query.
+    const regional=question('negative-regional.example.cn',28);
+    binaryReplyOverride=b=>reply(b.subarray(0,regional.length),{cname:false});
+    assert.equal((await read(regional)).status,'negative-stored');
+    const regionalRead=async(country,ip)=>{
+      const req=new Request('https://resolver.example/ech?'+daily+'&cnEcs=auto',{
+        method:'POST',headers:{'Content-Type':'application/dns-message','CF-Connecting-IP':ip},body:regional});
+      Object.defineProperty(req,'cf',{value:{country}});
+      return worker.fetch(req,env,ctx);
+    };
+    const mainlandStart=wireBodies.length;
+    for(let i=0;i<2;i++){
+      const result=await regionalRead('CN','192.0.2.123');
+      assert.notEqual(result.headers.get('X-DNS-Cache-Status'),'negative-hit');
+      assert.notEqual(result.headers.get('X-DNS-Cache-Status'),'negative-stored');
+      assert.equal(result.headers.get('X-Cache'),null);
+      assert.equal(Buffer.from(await result.arrayBuffer()).readUInt16BE(10),0);
+    }
+    assert.ok(wireBodies.slice(mainlandStart).some(x=>x.body.subarray(-11).toString('hex')==='0008000700011800c00002'));
+    assert.equal((await regionalRead('US','192.0.2.123')).headers.get('X-DNS-Cache-Status'),'negative-hit');
   } finally {Date.now=saved;binaryReplyOverride=null;}
 }
 console.log('Doh-ECH smoke tests passed (including record-type hedge, DNS cache TTL, authority aging, Meta ECH and ECS)');

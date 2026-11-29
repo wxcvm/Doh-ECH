@@ -6,6 +6,10 @@ on:
       - '.github/workflows/balanced-production-probe.yml'
       - 'scripts/balanced-probe.py'
       - 'scripts/benchmark-summary.py'
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 jobs:

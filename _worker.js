@@ -1870,11 +1870,16 @@ async function resolveDomainToIp(domain, type = 1, clientIP) {
  */
 async function fetchWithTimeout(url, init = {}, timeoutMs = 2000, consume = response => response) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const parentSignal = init.signal;
+    const abort = () => controller.abort();
+    if (parentSignal?.aborted) abort();
+    else parentSignal?.addEventListener('abort', abort, { once: true });
+    const timer = setTimeout(abort, timeoutMs);
     try {
         return await consume(await fetch(url, { ...init, signal: controller.signal }));
     } finally {
         clearTimeout(timer);
+        parentSignal?.removeEventListener('abort', abort);
     }
 }
 
@@ -1942,8 +1947,8 @@ async function queryUpstreamDNS(name, type, clientIP = '', upstreamUrl = null, p
     runtimeMetrics.cache.json.misses++;
     let result;
     try {
-        result = await raceUpstreams(upstreamList, 'json', url =>
-            fetchWithTimeout(url + '?' + params.toString(), { headers: { Accept: 'application/dns-json' } }, 2000, async res => {
+        result = await raceUpstreams(upstreamList, 'json', (url, signal) =>
+            fetchWithTimeout(url + '?' + params.toString(), { headers: { Accept: 'application/dns-json' }, signal }, 2000, async res => {
                 if (!res.ok) throw new Error('upstream HTTP error');
                 const payload = await res.json();
                 if (!isUsableDnsJson(payload, type, name)) throw new Error('invalid upstream DNS answer');
@@ -2019,7 +2024,7 @@ function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) 
         if (!h || now - h.updated > 60_000) return 150;
         return h.latency + h.failures * 250;
     };
-    const ordered = [...endpoints].sort((a, b) => score(a) - score(b));
+    const ordered = [...new Set(endpoints)].sort((a, b) => score(a) - score(b));
     // Only domestic HTTPS/SVCB receives the earlier latency hedge: the staging
     // A/B showed mixed A/AAAA tails but a repeatable HTTPS tail improvement.
     // Keep A/AAAA at 100ms unless the primary has recent failures.
@@ -2034,10 +2039,13 @@ function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) 
     };
     return new Promise((resolve, reject) => {
         let next = 0, pending = 0, timer = null, done = false, fallback = null;
+        const active = new Set();
         function finish(value, error) {
             if (done) return;
             done = true;
             clearTimeout(timer);
+            for (const controller of active) controller.abort();
+            active.clear();
             if (error) reject(error); else resolve(value);
         }
         function launch() {
@@ -2048,6 +2056,8 @@ function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) 
             const stats=runtimeMetrics.upstreams[key(url)] ||= {attempts:0,completed:0,valid:0,failed:0,ms:0};
             stats.attempts++;
             pending++;
+            const controller = new AbortController();
+            active.add(controller);
             const record = ok => {
                 const old = upstreamHealth.get(key(url));
                 const latency = Math.max(1, Date.now() - started);
@@ -2058,17 +2068,19 @@ function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) 
                     updated: Date.now()
                 });
             };
-            Promise.resolve().then(() => run(url)).then(value => {
-                record(true);
+            Promise.resolve().then(() => run(url, controller.signal)).then(value => {
+                active.delete(controller);
                 if (done) return;
+                record(true);
                 pending--;
                 if (preferred(value)) return finish(value);
                 fallback = betterFallback(fallback, value);
                 if (next < ordered.length) launch();
                 else if (!pending) finish(fallback);
             }, () => {
-                record(false);
+                active.delete(controller);
                 if (done) return;
+                record(false);
                 pending--;
                 if (next < ordered.length) launch();
                 else if (!pending) finish(fallback, fallback ? null : new Error('all upstreams failed'));
@@ -2578,8 +2590,8 @@ async function forwardQuery(body, upstreams = UPSTREAM_DNS_LIST, preferRecord = 
     const parsedQuery = inspectDnsWire(body);
     // Race valid complete DNS replies, not just the first HTTP-200 header.
     // A temporary DNS SERVFAIL is not a successful upstream resolution.
-    const requestUpstream = url =>
-        fetchWithTimeout(url, reqInit, 2000, async res => {
+    const requestUpstream = (url, signal) =>
+        fetchWithTimeout(url, { ...reqInit, signal }, 2000, async res => {
             if (!res.ok || !(res.headers.get('Content-Type') || '').toLowerCase().startsWith('application/dns-message')) {
                 throw new Error('upstream returned non-DNS response');
             }

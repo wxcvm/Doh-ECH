@@ -45,14 +45,20 @@ test('nonpreferred result remains available if all other resolvers fail',async()
     assert.equal(result,'usable fallback');
 });
 test('parent cancellation reaches fetch and body consumption',async()=>{
-    const parent=new AbortController();let signal;
+    const parent=new AbortController();let signal, ready;
+    const reading=new Promise(resolve=>{ready=resolve;});
     const {fetchWithTimeout}=harness(async(_url,init)=>{
         signal=init.signal;
-        return {read:()=>new Promise((resolve,reject)=>signal.addEventListener('abort',()=>reject(Error('body canceled')),{once:true}))};
+        return {read:()=>new Promise((resolve,reject)=>{
+            if(signal.aborted){reject(Error('body canceled'));return;}
+            signal.addEventListener('abort',()=>reject(Error('body canceled')),{once:true});
+            ready();
+        })};
     });
     const promise=fetchWithTimeout('https://example.test',{signal:parent.signal},2000,res=>res.read());
-    await Promise.resolve();await Promise.resolve();
+    const rejected=assert.rejects(promise,/body canceled/);
+    await Promise.race([reading,rejected]);
     parent.abort();
-    await assert.rejects(promise,/body canceled/);
+    await rejected;
     assert.equal(signal.aborted,true);
 });

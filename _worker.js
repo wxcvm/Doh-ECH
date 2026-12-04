@@ -340,6 +340,17 @@ async function forwardBalanced(rawBuffer, domain, config, clientIP) {
     finally{m[group+'Completed']++;m[group+'Ms']+=Math.max(0,Date.now()-start);}
 }
 const balancedPending = new Map();
+// Wait only on a request-local timer, never another request's I/O promise.
+// Staggered polling bounds added latency to 150ms (plus timer scheduling).
+async function waitForBalancedCache(cache,key,id,pendingKey,pause=ms=>new Promise(resolve=>setTimeout(resolve,ms))) {
+    for(const delay of [10,20,30,40,50]) {
+        if(!balancedPending.has(pendingKey))break;
+        await pause(delay);
+        const hit=balancedCacheRead(cache,key,id);
+        if(hit)return hit;
+    }
+    return null;
+}
 async function forwardBalancedCore(rawBuffer, domain, config, clientIP, domestic) {
     const ecs=domestic?balancedEcsIP(config,clientIP):'';
     const parsed=inspectDnsWire(rawBuffer);
@@ -349,16 +360,15 @@ async function forwardBalancedCore(rawBuffer, domain, config, clientIP, domestic
     const id=new DataView(rawBuffer).getUint16(0);
     let hit=key&&balancedCacheRead(cache,key,id);
     const pendingKey=key&&(domestic?'cn|':'intl|')+key;
-    // Workers cannot safely share request-owned fetch promises across requests.
-    // Wait briefly on our own timer, then read only the validated positive cache.
-    if(!hit && pendingKey && balancedPending.has(pendingKey)) {
-        for(let i=0;i<5 && balancedPending.has(pendingKey);i++) {
-            await new Promise(resolve=>setTimeout(resolve,10));
-            hit=balancedCacheRead(cache,key,id);
-            if(hit)break;
-        }
-    }
     const c=runtimeMetrics.cache[domestic?'domestic':'international'];
+    if(!hit && pendingKey && balancedPending.has(pendingKey)) {
+        const started=Date.now();
+        c.coalesceWaits=(c.coalesceWaits||0)+1;
+        hit=await waitForBalancedCache(cache,key,id,pendingKey);
+        c.coalesceWaitMs=(c.coalesceWaitMs||0)+Math.max(0,Date.now()-started);
+        if(hit)c.coalesceHits=(c.coalesceHits||0)+1;
+        else c.coalesceMisses=(c.coalesceMisses||0)+1;
+    }
     if(!key)c.bypasses++;else if(hit)c.hits++;else c.misses++;
     if(hit)return dnsResponse(hit,{'X-Cache':domestic?'DOMESTIC_HIT':'INTERNATIONAL_HIT','X-DNS-Cache-Status':cache.get(key)?.negative?'negative-hit':'hit'});
     // Track every active upstream attempt, including callers that timed out waiting.

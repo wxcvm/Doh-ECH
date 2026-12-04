@@ -97,3 +97,56 @@ test('coalescing stops early after the last pending attempt finishes without cac
     }),null);
     assert.equal(elapsed,10);
 });
+
+function echHarness() {
+    let now=10000;
+    const cacheMap=new Map(),shared=new Map(),calls=[];
+    let reply=null,fail=false;
+    const src=section('const echRetryAfter = new Map();','function parseSvcParamsFromData(');
+    const api=runInNewContext(src+'\n({fetchRealEch,echRetryAfter,deferEchRetry})',{
+        Date:{now:()=>now},Map,encodeURIComponent,cacheMap,ECH_CACHE_TTL:3600000,
+        ecsPrefix:ip=>ip||'',
+        readCache:async key=>shared.get(key)||null,
+        writeCache:async()=>{},
+        rememberCacheEntry:(key,entry)=>cacheMap.set(key,entry),
+        queryUpstreamDNS:async (name,type,ip)=>{calls.push([name,type,ip]);if(fail)throw Error('transport');return reply;},
+        parseHttpsRecord:()=>({ech:'test-key'}),
+        upstreamAnswerTtl:data=>data.Answer[0].TTL,
+    });
+    return {...api,calls,cacheMap,shared,advance:ms=>{now+=ms;},setReply:value=>{reply=value;},setFail:value=>{fail=value;}};
+}
+test('ECH transport failure retries once per exact key after short cooldown',async()=>{
+    const h=echHarness();
+    assert.equal(await h.fetchRealEch('example.com','192.0.2.0/24'),null);
+    assert.equal(await h.fetchRealEch('example.com','192.0.2.0/24'),null);
+    assert.equal(h.calls.length,1);
+    await h.fetchRealEch('example.com','198.51.100.0/24');
+    assert.equal(h.calls.length,2);
+    h.advance(2000);
+    h.setReply({Answer:[{type:65,data:'ech',TTL:30}]});
+    const result=await h.fetchRealEch('example.com','192.0.2.0/24');
+    assert.equal(result.ech,'test-key');
+    assert.equal(result.ttl,30);
+    assert.equal(h.calls.length,3);
+});
+test('ECH positive cache takes precedence over failure backoff',async()=>{
+    const h=echHarness();
+    h.setFail(true);
+    await h.fetchRealEch('cloudflare-ech.com','192.0.2.0/24');
+    h.shared.set('https://dns-cache/ech-v3:cloudflare-ech.com:none',JSON.stringify({ech:'fresh-key',expire:40000}));
+    const result=await h.fetchRealEch('cloudflare-ech.com','198.51.100.0/24');
+    assert.equal(result.ech,'fresh-key');
+    assert.equal(result.ttl,30);
+    assert.equal(h.calls.length,1);
+});
+test('ECH cooldown map is bounded and does not store negative DNS answers',async()=>{
+    const h=echHarness();
+    for(let i=0;i<600;i++)h.deferEchRetry('key'+i);
+    assert.equal(h.echRetryAfter.size,512);
+    assert.equal(h.echRetryAfter.has('key0'),false);
+    h.setReply({Status:0,Answer:[]});
+    await h.fetchRealEch('no-ech.example','');
+    await h.fetchRealEch('no-ech.example','');
+    assert.equal(h.calls.length,2);
+    assert.equal(h.cacheMap.size,0);
+});

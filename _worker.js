@@ -2129,6 +2129,13 @@ async function fetchMetaEch(domain, clientIP) {
     return { ech: META_ECH_CONFIG, ttl: 30, legacy: true };
 }
 
+// Bounded, isolate-local transport backoff. No stale or synthetic ECH is cached.
+const echRetryAfter = new Map();
+function deferEchRetry(key) {
+    echRetryAfter.delete(key);
+    if (echRetryAfter.size >= 512) echRetryAfter.delete(echRetryAfter.keys().next().value);
+    echRetryAfter.set(key, Date.now() + 2000);
+}
 async function fetchRealEch(echDomain, clientIP) {
     echDomain = echDomain.toLowerCase().replace(/\.$/, '');
     // Cloudflare's public bootstrap is shared; custom ECH names may vary by ECS.
@@ -2149,14 +2156,18 @@ async function fetchRealEch(echDomain, clientIP) {
             }
         }
     } catch (e) {}
-    // 3. 上游查询（多上游校验式竞速：优先取含 ECH 的 HTTPS 记录，
-    //    不再单点依赖 dns.google；RFC3597 格式已由 parseSvcParamsFromData 兼容）
+    // A transient upstream failure is not a DNS negative answer. Suppress only
+    // repeat network attempts for this exact domain/ECS key, not positive cache hits.
+    const retryAt = echRetryAfter.get(cacheKey);
+    if (retryAt && Date.now() < retryAt) return null;
+    if (retryAt) echRetryAfter.delete(cacheKey);
     try {
-        let data = await queryUpstreamDNS(echDomain, 65, lookupIP, null, true);
+        const data = await queryUpstreamDNS(echDomain, 65, lookupIP, null, true);
         if (!data) {
-            await new Promise(r => setTimeout(r, 100));
-            data = await queryUpstreamDNS(echDomain, 65, lookupIP, null, true);
+            deferEchRetry(cacheKey);
+            return null;
         }
+        echRetryAfter.delete(cacheKey);
         if (data && data.Answer) {
             const rec = data.Answer.find(r => r.type === 65 && parseHttpsRecord(r.data)?.ech);
             if (rec) {
@@ -2172,7 +2183,7 @@ async function fetchRealEch(echDomain, clientIP) {
                 }
             }
         }
-    } catch {}
+    } catch { deferEchRetry(cacheKey); }
     return null;
 }
 

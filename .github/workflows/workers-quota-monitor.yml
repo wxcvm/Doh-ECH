@@ -1,0 +1,42 @@
+name: Workers quota monitor
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: workers-quota-monitor
+  cancel-in-progress: false
+jobs:
+  quota:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+      CF_ANALYTICS_TOKEN: ${{ secrets.CF_ANALYTICS_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read account-wide quota without invoking Workers
+        shell: bash
+        run: |
+          if [ -z "$CF_ACCOUNT_ID" ] || [ -z "$CF_ANALYTICS_TOKEN" ]; then
+            echo "::error::Configure CF_ACCOUNT_ID and a read-only CF_ANALYTICS_TOKEN in repository Actions secrets."
+            echo "Quota monitor unavailable: required read-only credentials are not configured." >> "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
+          rc=0
+          python3 scripts/worker-quota.py --fail-on-warning > quota.json || rc=$?
+          if [ "$rc" -eq 2 ] || [ ! -s quota.json ]; then
+            echo "::error::Cloudflare quota analytics unavailable; usage is unknown."
+            echo "Quota monitor unavailable: analytics query failed." >> "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
+          echo '### Workers quota estimate (UTC)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat quota.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -eq 1 ]; then
+            echo "::error::Workers quota warning, traffic burst, or projected exhaustion. See job summary."
+          fi
+          exit "$rc"

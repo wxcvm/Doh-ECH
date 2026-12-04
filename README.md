@@ -384,7 +384,9 @@ python scripts/worker-quota.py
 python scripts/worker-quota.py --warn 80 --critical 95 --fail-on-warning
 ```
 
-默认免费额度为 100000 次/UTC 日，80% 告警、95% 严重、100% 耗尽。支持 `--limit` 自定义额度；输出包含预计剩余量、UTC 重置时间及各 Worker 的调用量。数据是 Analytics 估计值（可能采样、延迟，且不等同于完整计费记录）；最终额度以 Cloudflare Dashboard 为准。API 失败退出码为 2，启用 `--fail-on-warning` 时达到告警阈值退出码为 1。脚本不写入 Cloudflare、不生成 DNS 请求、不保存令牌。未配置自动执行或通知时，仅在手动运行时检查。
+默认免费额度为 100000 次/UTC 日，80% 告警、95% 严重、100% 耗尽。支持 `--limit` 自定义额度；输出包含预计剩余量、UTC 重置时间及各 Worker 的调用量。数据是 Analytics 估计值（可能采样、延迟，且不等同于完整计费记录）；最终额度以 Cloudflare Dashboard 为准。API 失败退出码为 2，启用 `--fail-on-warning` 时达到告警阈值退出码为 1。脚本不写入 Cloudflare、不生成 DNS 请求、不保存令牌。新增最近 15 分钟流量监测：默认达到 10000 次触发突增告警（可用 `--burst` 调整）；至少 5 分钟观察窗口内，若按近期速率推算将在 60 分钟内且在 UTC 重置前耗尽额度，也触发告警。速率预测不是承诺，不能识别所有突发或替代边缘限流。
+
+自动执行：将 `CF_ACCOUNT_ID` 和仅具备对应账户 Analytics Read 权限的 `CF_ANALYTICS_TOKEN` 放入 GitHub 仓库 Settings → Secrets and variables → Actions 的 secrets。合并到默认分支后，`Workers quota monitor` 工作流计划每 15 分钟检查一次，也可手动执行。告警时任务失败并生成 Job Summary，可在 GitHub 通知设置中启用 Actions 失败通知。缺少凭据或 API 失败会明确标记监控不可用，而不是显示零请求。定时任务可能延迟，不自动封禁客户端或更改套餐。不要将凭据写入源码。
 
 ### 私有运行监控
 

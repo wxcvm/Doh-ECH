@@ -39,5 +39,36 @@ class QuotaTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 quota.summarize(data,*self.window)
 
+    def recent_payload(self, total, recent):
+        data = self.payload(total, [("doh-ech", total)])
+        data["data"]["viewer"]["accounts"][0]["recent"] = [{"sum":{"requests":recent}}]
+        return data
+
+    def test_burst_below_daily_warning(self):
+        start, end, reset = self.window
+        result = quota.summarize(self.recent_payload(40000,15000), start,end,reset,
+                                 recent_start=end-timedelta(minutes=15))
+        self.assertEqual(result["status"],"normal")
+        self.assertTrue(result["burst_detected"])
+        self.assertTrue(result["alert"])
+        self.assertEqual(result["estimated_minutes_to_limit"],60)
+
+    def test_projected_exhaustion_before_reset(self):
+        start,end,reset = quota.utc_window(datetime(2026,11,28,12,tzinfo=timezone.utc))
+        result = quota.summarize(self.recent_payload(79000,6000),start,end,reset,
+                                 recent_start=end-timedelta(minutes=15))
+        self.assertFalse(result["burst_detected"])
+        self.assertTrue(result["imminent_exhaustion"])
+        self.assertTrue(result["alert"])
+        self.assertEqual(result["estimated_minutes_to_limit"],52.5)
+
+    def test_short_window_and_invalid_recent(self):
+        start,end,reset = quota.utc_window(datetime(2026,11,28,0,2,tzinfo=timezone.utc))
+        result = quota.summarize(self.recent_payload(1000,1000),start,end,reset,recent_start=start)
+        self.assertIsNone(result["recent_requests_per_minute"])
+        self.assertFalse(result["alert"])
+        with self.assertRaises(ValueError):
+            quota.summarize(self.recent_payload(1000,5000),start,end,reset,recent_start=start)
+
 if __name__ == "__main__":
     unittest.main()

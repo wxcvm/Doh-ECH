@@ -62,3 +62,38 @@ test('parent cancellation reaches fetch and body consumption',async()=>{
     await rejected;
     assert.equal(signal.aborted,true);
 });
+
+function coalescingHarness() {
+    const pending=new Map(),cache=new Map();
+    const wait=runInNewContext(section('async function waitForBalancedCache(', 'async function forwardBalancedCore(')+'\nwaitForBalancedCache',{
+        balancedPending:pending,
+        balancedCacheRead:(cache,key,id)=>cache.has(key)?{value:cache.get(key),id}:null,
+    });
+    return {pending,cache,wait};
+}
+test('coalescing reuses an exact-key result arriving after original 50ms window',async()=>{
+    const {pending,cache,wait}=coalescingHarness();
+    pending.set('intl|exact',1);let elapsed=0;
+    const hit=await wait(cache,'exact',42,'intl|exact',async ms=>{
+        elapsed+=ms;
+        if(elapsed>=60)cache.set('exact','answer');
+    });
+    assert.equal(elapsed,60);
+    assert.equal(hit.value,'answer');
+    assert.equal(hit.id,42);
+});
+test('coalescing bounds a miss to 150ms and never reuses another key',async()=>{
+    const {pending,cache,wait}=coalescingHarness();
+    pending.set('cn|exact',1);cache.set('other','different ECS or query');
+    let elapsed=0;
+    assert.equal(await wait(cache,'exact',42,'cn|exact',async ms=>{elapsed+=ms;}),null);
+    assert.equal(elapsed,150);
+});
+test('coalescing stops early after the last pending attempt finishes without cache',async()=>{
+    const {pending,cache,wait}=coalescingHarness();
+    pending.set('intl|exact',1);let elapsed=0;
+    assert.equal(await wait(cache,'exact',42,'intl|exact',async ms=>{
+        elapsed+=ms;pending.delete('intl|exact');
+    }),null);
+    assert.equal(elapsed,10);
+});

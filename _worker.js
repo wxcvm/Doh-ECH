@@ -701,11 +701,22 @@ const DOH_GET_CACHE = new Map();
 
 async function handleDoHRequest(req, injectEch, ctx, clientIP, env) {
     const url = new URL(req.url);
-    const config = buildConfig(url, req.headers);
-    config.clientCountry = req.cf?.country || '';
-    if (!config.clientIp) config.clientIp = clientIP;
-    // Pure forwarding must not fetch user-provided subscription URLs.
-    if (injectEch && config.enhance !== 'balanced') await applySubConfig(config, env);
+    // Reject malformed wire queries before constructing policy or fetching subscriptions.
+    const resolveValidated = async (buf) => {
+        const packet = inspectDnsWire(buf);
+        if (!packet || (packet.flags & 0x8000) || ((packet.flags & 0x7800) === 0 && !packet.questions.length)) {
+            return json({ error: 'Malformed DNS wire message' }, 400);
+        }
+        if (injectEch) {
+            const config = buildConfig(url, req.headers);
+            config.clientCountry = req.cf?.country || '';
+            if (!config.clientIp) config.clientIp = clientIP;
+            if (config.enhance !== 'balanced') await applySubConfig(config, env);
+            return handleDnsQuery(buf, config, ctx, config.clientIp);
+        }
+        const res = await forwardQuery(buf);
+        return dnsResponse(await res.arrayBuffer());
+    };
 
     if (req.method === 'POST') {
         const contentType = (req.headers.get('Content-Type') || '').toLowerCase();
@@ -715,9 +726,7 @@ async function handleDoHRequest(req, injectEch, ctx, clientIP, env) {
         const buf = await readLimitedDnsBody(req, 65535);
         if (!buf) return json({ error: 'DNS request too large' }, 413);
         if (buf.byteLength < 12) return json({ error: 'Malformed DNS wire message' }, 400);
-        if (injectEch) return handleDnsQuery(buf, config, ctx, config.clientIp);
-        const res = await forwardQuery(buf);
-        return dnsResponse(await res.arrayBuffer());
+        return resolveValidated(buf);
     }
     if (req.method === 'GET' && url.searchParams.get('dns')) {
         const dnsParam = url.searchParams.get('dns');
@@ -741,9 +750,7 @@ async function handleDoHRequest(req, injectEch, ctx, clientIP, env) {
         if (buf.byteLength < 12) return json({ error: 'Malformed DNS wire message' }, 400);
 
         // GET and POST share the same parsing, forwarding and synthesis path.
-        if (injectEch) return handleDnsQuery(buf, config, ctx, config.clientIp);
-        const res = await forwardQuery(buf);
-        return dnsResponse(await res.arrayBuffer());
+        return resolveValidated(buf);
     }
     // 既非 POST 线格式、也无 ?dns= 参数：这不是一个合法的 RFC8484 DoH 请求。
     // 早期版本返回 200 "OK"，会让配置错误的客户端把空响应当作有效结果并缓存，必须显式报错。

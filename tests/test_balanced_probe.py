@@ -23,6 +23,32 @@ class Reply(io.BytesIO):
 
 
 class ProbeTests(unittest.TestCase):
+    def test_outcome_counts_keep_endpoints_and_failure_types_separate(self):
+        rows = [
+            {"type": 1, "endpoint": "target", "outcome": "noerror"},
+            {"type": 28, "endpoint": "target", "outcome": "nodata"},
+            {"type": 65, "endpoint": "target", "http_status": 429,
+             "error": "private diagnostic"},
+            {"type": 1, "endpoint": "baseline", "outcome": "servfail"},
+            {"type": 28, "endpoint": "baseline", "outcome": "dns_error", "rcode_low4": 5},
+            {"type": 65, "endpoint": "baseline", "error": "private diagnostic"},
+            {"type": "doh_https", "endpoint": "baseline", "http_status": 503},
+        ]
+        with patch("sys.stderr", new_callable=io.StringIO) as out:
+            probe.report_dns_outcomes(rows)
+        log = out.getvalue()
+        self.assertNotIn("private diagnostic", log)
+        self.assertEqual(json.loads(log.removeprefix("DoH outcome counts: ")), {
+            "target": {"noerror": 1, "nodata": 1, "http_429": 1},
+            "baseline": {"servfail": 1, "dns_error_5": 1, "transport_or_parse_error": 1},
+        })
+
+    def test_outcome_counts_default_endpoint_and_unknown(self):
+        with patch("sys.stderr", new_callable=io.StringIO) as out:
+            probe.report_dns_outcomes([{"type": 1}, {"type": 65, "outcome": "nodata"}])
+        self.assertEqual(json.loads(out.getvalue().removeprefix("DoH outcome counts: ")),
+                         {"target": {"unknown": 1, "nodata": 1}})
+
     def test_custom_hosts_without_network(self):
         argv = ["probe", "--url", "https://example.com/ech", "--rounds", "1",
                 "--hosts", "www.jd.com, www.cloudflare.com."]

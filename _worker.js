@@ -2029,9 +2029,13 @@ const upstreamHealth = new Map();
 function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) => a ?? b, queryType = 0) {
     const now = Date.now();
     const key = url => kind + ':' + url;
-    const score = url => {
+    const freshHealth = (url, at) => {
         const h = upstreamHealth.get(key(url));
-        if (!h || now - h.updated > 60_000) return 150;
+        return h && at >= h.updated && at - h.updated <= 60_000 ? h : null;
+    };
+    const score = url => {
+        const h = freshHealth(url, now);
+        if (!h) return 150;
         return h.latency + h.failures * 250;
     };
     const ordered = [...new Set(endpoints)].sort((a, b) => score(a) - score(b));
@@ -2040,9 +2044,9 @@ function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) 
     // Keep A/AAAA at 100ms unless the primary has recent failures.
     const domesticWire = kind === 'wire' && endpoints === BALANCED_CN_WIRE;
     const hedgeDelay = url => {
-        const h = upstreamHealth.get(key(url));
+        const h = freshHealth(url, now);
         if (!domesticWire) return 100;
-        if (!h || now < h.updated || now - h.updated > 60_000) return queryType === 65 ? 50 : 100;
+        if (!h) return queryType === 65 ? 50 : 100;
         if (h.failures) return 25;
         if (queryType !== 65) return 100;
         return Math.max(25, Math.min(100, Math.round(100 - h.latency / 2)));
@@ -2069,13 +2073,14 @@ function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) 
             const controller = new AbortController();
             active.add(controller);
             const record = ok => {
-                const old = upstreamHealth.get(key(url));
-                const latency = Math.max(1, Date.now() - started);
+                const completedAt = Date.now();
+                const old = freshHealth(url, completedAt);
+                const latency = Math.max(1, completedAt - started);
                 stats.completed++;stats[ok?'valid':'failed']++;stats.ms+=latency;
                 upstreamHealth.set(key(url), {
                     latency: old ? old.latency * 0.75 + latency * 0.25 : latency,
                     failures: ok ? 0 : Math.min(4, (old?.failures || 0) + 1),
-                    updated: Date.now()
+                    updated: completedAt
                 });
             };
             Promise.resolve().then(() => run(url, controller.signal)).then(value => {

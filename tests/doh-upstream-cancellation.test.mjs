@@ -8,9 +8,9 @@ function section(a,b) {
     assert.ok(start>=0 && end>start);
     return source.slice(start,end);
 }
-function harness(fetchImpl = globalThis.fetch) {
+function harness(fetchImpl = globalThis.fetch, clock = Date) {
     const runtimeMetrics={upstreams:{}},upstreamHealth=new Map();
-    const ctx={runtimeMetrics,upstreamHealth,BALANCED_CN_WIRE:[],AbortController,Date,Promise,Map,Set,setTimeout,clearTimeout,fetch:fetchImpl};
+    const ctx={runtimeMetrics,upstreamHealth,BALANCED_CN_WIRE:[],AbortController,Date:clock,Promise,Map,Set,setTimeout,clearTimeout,fetch:fetchImpl};
     const race=section('function raceUpstreams(', 'function preferredDnsAnswer(');
     const timed=section('async function fetchWithTimeout(', '/**');
     return {...runInNewContext(race+'\n'+timed+'\n({raceUpstreams,fetchWithTimeout})',ctx),runtimeMetrics,upstreamHealth};
@@ -43,6 +43,36 @@ test('nonpreferred result remains available if all other resolvers fail',async()
         return 'usable fallback';
     },()=>false);
     assert.equal(result,'usable fallback');
+});
+test('expired resolver health is not carried into a new latency sample',async()=>{
+    let now=100000;
+    const {raceUpstreams,upstreamHealth}=harness(globalThis.fetch,{now:()=>now});
+    upstreamHealth.set('wire:resolver',{latency:1800,failures:4,updated:now-60001});
+    await raceUpstreams(['resolver'],'wire',async()=>{now+=20;return 'ok';},()=>true);
+    const health=upstreamHealth.get('wire:resolver');
+    assert.equal(health.latency,20);
+    assert.equal(health.failures,0);
+    assert.equal(health.updated,now);
+});
+test('fresh health preserves smoothing and a stale failure starts a new streak',async()=>{
+    let now=100000;
+    const {raceUpstreams,upstreamHealth}=harness(globalThis.fetch,{now:()=>now});
+    upstreamHealth.set('wire:resolver',{latency:100,failures:0,updated:now-100});
+    await raceUpstreams(['resolver'],'wire',async()=>{now+=20;return 'ok';},()=>true);
+    assert.equal(upstreamHealth.get('wire:resolver').latency,80);
+    now+=60001;
+    upstreamHealth.set('wire:resolver',{latency:1800,failures:4,updated:now-60001});
+    await assert.rejects(raceUpstreams(['resolver'],'wire',async()=>{now+=10;throw Error('failed');},()=>true));
+    assert.equal(upstreamHealth.get('wire:resolver').latency,10);
+    assert.equal(upstreamHealth.get('wire:resolver').failures,1);
+});
+test('future health timestamps cannot poison sorting after a clock change',async()=>{
+    let now=100000;
+    const {raceUpstreams,upstreamHealth}=harness(globalThis.fetch,{now:()=>now});
+    upstreamHealth.set('wire:future',{latency:1,failures:0,updated:now+1000});
+    upstreamHealth.set('wire:fresh',{latency:50,failures:0,updated:now-10});
+    const winner=await raceUpstreams(['future','fresh'],'wire',async url=>{now+=5;return url;},()=>true);
+    assert.equal(winner,'fresh');
 });
 test('parent cancellation reaches fetch and body consumption',async()=>{
     const parent=new AbortController();let signal, ready;

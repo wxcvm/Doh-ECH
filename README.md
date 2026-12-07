@@ -404,6 +404,12 @@ python scripts/worker-quota.py --warn 80 --critical 95 --fail-on-warning
 
 国际 A/AAAA/HTTPS 普通查询采用独立的 512 条 isolate 内正向报文缓存，并与国内缓存共享相同的 TTL、事务 ID 和空 EDNS0 处理规则。命中返回 `X-Cache: INTERNATIONAL_HIT`；国际查询不会注入国内 ECS。仅缓存完整、含请求类型地址的正常应答，不缓存负应答、DNSSEC DO、非空 OPT 或回退结果；国际 HTTPS 仅缓存符合条件的原生 HTTPS/CNAME 应答，国内 HTTPS 仍不缓存。国内外缓存独立计数，`/monitor` 可查看各自的命中率。国际地址查询也优先完整有效地址，国内规则和其他模式不变。缓存降低 DNS 重复查询耗时，不保证实际网站/CDN 连接速度。
 
+### 上游兼容性与 IPv6 验证
+
+上游 `nocf6` 默认值为 `false`，本项目旧模式仍为 `true`；均衡模式保留原生 AAAA/HTTPS 记录，不受旧模式的 `no6`、`nocf6` 影响。不要将上游默认值直接等同于更低延迟。先对照同一客户端网络的 IPv4/IPv6 连通性、DNS P50/P95、证书验证和实际网页加载，再决定是否调整默认配置。Meta AI 等新增域名应独立验证原生解析与服务端 ECH 配置；缺失增强规则不代表原生 DNS 不支持。
+
+性能脚本在 stderr 输出各端点的 DNS 结果分类计数（HTTP 状态、DNS RCODE、传输或解析错误、有效记录、NODATA 等），JSON 样本继续输出到 stdout。汇总不输出原始异常、URL 或客户端地址。在线 A/B 对比的是实际部署版本，不等同于当前 PR 源码测试；应同时检查两端失败率与正向样本构成，不能仅凭平均或中位延迟判断改进。
+
 ### 国内外均衡模式实测
 
 在 Windows Python 3 或 Android Termux 中运行：

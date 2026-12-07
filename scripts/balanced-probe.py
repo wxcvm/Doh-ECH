@@ -6,6 +6,7 @@ import secrets
 import socket
 import ssl
 import struct
+import sys
 import time
 import urllib.request
 import urllib.error
@@ -211,6 +212,26 @@ def measure(fn, *args):
         return {"error": str(exc)}
 
 
+def report_dns_outcomes(rows):
+    """Emit compact endpoint-level evidence without URLs, IPs or raw errors."""
+    counts = {}
+    for row in rows:
+        if row.get("type") not in (1, 28, 65):
+            continue
+        endpoint = row.get("endpoint", "target")
+        if "http_status" in row:
+            reason = "http_" + str(row["http_status"])
+        elif "error" in row:
+            reason = "transport_or_parse_error"
+        else:
+            reason = row.get("outcome", "unknown")
+            if reason == "dns_error" and "rcode_low4" in row:
+                reason += "_" + str(row["rcode_low4"])
+        bucket = counts.setdefault(endpoint, {})
+        bucket[reason] = bucket.get(reason, 0) + 1
+    print("DoH outcome counts: " + json.dumps(counts, sort_keys=True), file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", required=True)
@@ -256,6 +277,7 @@ def main():
                 rows.append(row)
         if not args.dns_only:
             rows.append({"host": host, "type": "system_https", **measure(https_probe, host, args.timeout)})
+    report_dns_outcomes(rows)
     print(json.dumps({"method": args.method, "note": "First query is not guaranteed cold; X-Cache identifies observed hits. DNS latency alone is not proof of DNS success: inspect outcome (including nodata for NOERROR with no answer), rcode_low4 and truncated, and treat missing cache/route headers as unknown rather than misses. Optional baseline queries are interleaved, not identical cache or network conditions, and may differ in ECS/ECH policy. HTTPS uses system DNS, not necessarily tested DoH. Optional doh_https connects to an address returned by each tested endpoint with original hostname/SNI and certificate verification; no ECH verification.", "samples": rows}, indent=2))
 
 

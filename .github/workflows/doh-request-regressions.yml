@@ -1,0 +1,20 @@
+name: DoH request and upstream regression tests
+on:
+  pull_request:
+    paths:
+      - '_worker.js'
+      - 'tests/doh-request-validation.test.mjs'
+      - 'tests/doh-upstream-cancellation.test.mjs'
+      - '.github/workflows/doh-request-regressions.yml'
+permissions:
+  contents: read
+jobs:
+  offline-regressions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test tests/doh-request-validation.test.mjs tests/doh-upstream-cancellation.test.mjs

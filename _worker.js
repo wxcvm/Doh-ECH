@@ -340,6 +340,17 @@ async function forwardBalanced(rawBuffer, domain, config, clientIP) {
     finally{m[group+'Completed']++;m[group+'Ms']+=Math.max(0,Date.now()-start);}
 }
 const balancedPending = new Map();
+// Wait only on a request-local timer, never another request's I/O promise.
+// Staggered polling bounds added latency to 150ms (plus timer scheduling).
+async function waitForBalancedCache(cache,key,id,pendingKey,pause=ms=>new Promise(resolve=>setTimeout(resolve,ms))) {
+    for(const delay of [10,20,30,40,50]) {
+        if(!balancedPending.has(pendingKey))break;
+        await pause(delay);
+        const hit=balancedCacheRead(cache,key,id);
+        if(hit)return hit;
+    }
+    return null;
+}
 async function forwardBalancedCore(rawBuffer, domain, config, clientIP, domestic) {
     const ecs=domestic?balancedEcsIP(config,clientIP):'';
     const parsed=inspectDnsWire(rawBuffer);
@@ -349,16 +360,15 @@ async function forwardBalancedCore(rawBuffer, domain, config, clientIP, domestic
     const id=new DataView(rawBuffer).getUint16(0);
     let hit=key&&balancedCacheRead(cache,key,id);
     const pendingKey=key&&(domestic?'cn|':'intl|')+key;
-    // Workers cannot safely share request-owned fetch promises across requests.
-    // Wait briefly on our own timer, then read only the validated positive cache.
-    if(!hit && pendingKey && balancedPending.has(pendingKey)) {
-        for(let i=0;i<5 && balancedPending.has(pendingKey);i++) {
-            await new Promise(resolve=>setTimeout(resolve,10));
-            hit=balancedCacheRead(cache,key,id);
-            if(hit)break;
-        }
-    }
     const c=runtimeMetrics.cache[domestic?'domestic':'international'];
+    if(!hit && pendingKey && balancedPending.has(pendingKey)) {
+        const started=Date.now();
+        c.coalesceWaits=(c.coalesceWaits||0)+1;
+        hit=await waitForBalancedCache(cache,key,id,pendingKey);
+        c.coalesceWaitMs=(c.coalesceWaitMs||0)+Math.max(0,Date.now()-started);
+        if(hit)c.coalesceHits=(c.coalesceHits||0)+1;
+        else c.coalesceMisses=(c.coalesceMisses||0)+1;
+    }
     if(!key)c.bypasses++;else if(hit)c.hits++;else c.misses++;
     if(hit)return dnsResponse(hit,{'X-Cache':domestic?'DOMESTIC_HIT':'INTERNATIONAL_HIT','X-DNS-Cache-Status':cache.get(key)?.negative?'negative-hit':'hit'});
     // Track every active upstream attempt, including callers that timed out waiting.
@@ -701,11 +711,22 @@ const DOH_GET_CACHE = new Map();
 
 async function handleDoHRequest(req, injectEch, ctx, clientIP, env) {
     const url = new URL(req.url);
-    const config = buildConfig(url, req.headers);
-    config.clientCountry = req.cf?.country || '';
-    if (!config.clientIp) config.clientIp = clientIP;
-    // Pure forwarding must not fetch user-provided subscription URLs.
-    if (injectEch && config.enhance !== 'balanced') await applySubConfig(config, env);
+    // Reject malformed wire queries before constructing policy or fetching subscriptions.
+    const resolveValidated = async (buf) => {
+        const packet = inspectDnsWire(buf);
+        if (!packet || (packet.flags & 0x8000) || ((packet.flags & 0x7800) === 0 && !packet.questions.length)) {
+            return json({ error: 'Malformed DNS wire message' }, 400);
+        }
+        if (injectEch) {
+            const config = buildConfig(url, req.headers);
+            config.clientCountry = req.cf?.country || '';
+            if (!config.clientIp) config.clientIp = clientIP;
+            if (config.enhance !== 'balanced') await applySubConfig(config, env);
+            return handleDnsQuery(buf, config, ctx, config.clientIp);
+        }
+        const res = await forwardQuery(buf);
+        return dnsResponse(await res.arrayBuffer());
+    };
 
     if (req.method === 'POST') {
         const contentType = (req.headers.get('Content-Type') || '').toLowerCase();
@@ -715,9 +736,7 @@ async function handleDoHRequest(req, injectEch, ctx, clientIP, env) {
         const buf = await readLimitedDnsBody(req, 65535);
         if (!buf) return json({ error: 'DNS request too large' }, 413);
         if (buf.byteLength < 12) return json({ error: 'Malformed DNS wire message' }, 400);
-        if (injectEch) return handleDnsQuery(buf, config, ctx, config.clientIp);
-        const res = await forwardQuery(buf);
-        return dnsResponse(await res.arrayBuffer());
+        return resolveValidated(buf);
     }
     if (req.method === 'GET' && url.searchParams.get('dns')) {
         const dnsParam = url.searchParams.get('dns');
@@ -741,9 +760,7 @@ async function handleDoHRequest(req, injectEch, ctx, clientIP, env) {
         if (buf.byteLength < 12) return json({ error: 'Malformed DNS wire message' }, 400);
 
         // GET and POST share the same parsing, forwarding and synthesis path.
-        if (injectEch) return handleDnsQuery(buf, config, ctx, config.clientIp);
-        const res = await forwardQuery(buf);
-        return dnsResponse(await res.arrayBuffer());
+        return resolveValidated(buf);
     }
     // 既非 POST 线格式、也无 ?dns= 参数：这不是一个合法的 RFC8484 DoH 请求。
     // 早期版本返回 200 "OK"，会让配置错误的客户端把空响应当作有效结果并缓存，必须显式报错。
@@ -1863,11 +1880,16 @@ async function resolveDomainToIp(domain, type = 1, clientIP) {
  */
 async function fetchWithTimeout(url, init = {}, timeoutMs = 2000, consume = response => response) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const parentSignal = init.signal;
+    const abort = () => controller.abort();
+    if (parentSignal?.aborted) abort();
+    else parentSignal?.addEventListener('abort', abort, { once: true });
+    const timer = setTimeout(abort, timeoutMs);
     try {
         return await consume(await fetch(url, { ...init, signal: controller.signal }));
     } finally {
         clearTimeout(timer);
+        parentSignal?.removeEventListener('abort', abort);
     }
 }
 
@@ -1935,8 +1957,8 @@ async function queryUpstreamDNS(name, type, clientIP = '', upstreamUrl = null, p
     runtimeMetrics.cache.json.misses++;
     let result;
     try {
-        result = await raceUpstreams(upstreamList, 'json', url =>
-            fetchWithTimeout(url + '?' + params.toString(), { headers: { Accept: 'application/dns-json' } }, 2000, async res => {
+        result = await raceUpstreams(upstreamList, 'json', (url, signal) =>
+            fetchWithTimeout(url + '?' + params.toString(), { headers: { Accept: 'application/dns-json' }, signal }, 2000, async res => {
                 if (!res.ok) throw new Error('upstream HTTP error');
                 const payload = await res.json();
                 if (!isUsableDnsJson(payload, type, name)) throw new Error('invalid upstream DNS answer');
@@ -2007,30 +2029,37 @@ const upstreamHealth = new Map();
 function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) => a ?? b, queryType = 0) {
     const now = Date.now();
     const key = url => kind + ':' + url;
-    const score = url => {
+    const freshHealth = (url, at) => {
         const h = upstreamHealth.get(key(url));
-        if (!h || now - h.updated > 60_000) return 150;
+        return h && at >= h.updated && at - h.updated <= 60_000 ? h : null;
+    };
+    const score = url => {
+        const h = freshHealth(url, now);
+        if (!h) return 150;
         return h.latency + h.failures * 250;
     };
-    const ordered = [...endpoints].sort((a, b) => score(a) - score(b));
+    const ordered = [...new Set(endpoints)].sort((a, b) => score(a) - score(b));
     // Only domestic HTTPS/SVCB receives the earlier latency hedge: the staging
     // A/B showed mixed A/AAAA tails but a repeatable HTTPS tail improvement.
     // Keep A/AAAA at 100ms unless the primary has recent failures.
     const domesticWire = kind === 'wire' && endpoints === BALANCED_CN_WIRE;
     const hedgeDelay = url => {
-        const h = upstreamHealth.get(key(url));
+        const h = freshHealth(url, now);
         if (!domesticWire) return 100;
-        if (!h || now < h.updated || now - h.updated > 60_000) return queryType === 65 ? 50 : 100;
+        if (!h) return queryType === 65 ? 50 : 100;
         if (h.failures) return 25;
         if (queryType !== 65) return 100;
         return Math.max(25, Math.min(100, Math.round(100 - h.latency / 2)));
     };
     return new Promise((resolve, reject) => {
         let next = 0, pending = 0, timer = null, done = false, fallback = null;
+        const active = new Set();
         function finish(value, error) {
             if (done) return;
             done = true;
             clearTimeout(timer);
+            for (const controller of active) controller.abort();
+            active.clear();
             if (error) reject(error); else resolve(value);
         }
         function launch() {
@@ -2041,27 +2070,32 @@ function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) 
             const stats=runtimeMetrics.upstreams[key(url)] ||= {attempts:0,completed:0,valid:0,failed:0,ms:0};
             stats.attempts++;
             pending++;
+            const controller = new AbortController();
+            active.add(controller);
             const record = ok => {
-                const old = upstreamHealth.get(key(url));
-                const latency = Math.max(1, Date.now() - started);
+                const completedAt = Date.now();
+                const old = freshHealth(url, completedAt);
+                const latency = Math.max(1, completedAt - started);
                 stats.completed++;stats[ok?'valid':'failed']++;stats.ms+=latency;
                 upstreamHealth.set(key(url), {
                     latency: old ? old.latency * 0.75 + latency * 0.25 : latency,
                     failures: ok ? 0 : Math.min(4, (old?.failures || 0) + 1),
-                    updated: Date.now()
+                    updated: completedAt
                 });
             };
-            Promise.resolve().then(() => run(url)).then(value => {
-                record(true);
+            Promise.resolve().then(() => run(url, controller.signal)).then(value => {
+                active.delete(controller);
                 if (done) return;
+                record(true);
                 pending--;
                 if (preferred(value)) return finish(value);
                 fallback = betterFallback(fallback, value);
                 if (next < ordered.length) launch();
                 else if (!pending) finish(fallback);
             }, () => {
-                record(false);
+                active.delete(controller);
                 if (done) return;
+                record(false);
                 pending--;
                 if (next < ordered.length) launch();
                 else if (!pending) finish(fallback, fallback ? null : new Error('all upstreams failed'));
@@ -2100,6 +2134,13 @@ async function fetchMetaEch(domain, clientIP) {
     return { ech: META_ECH_CONFIG, ttl: 30, legacy: true };
 }
 
+// Bounded, isolate-local transport backoff. No stale or synthetic ECH is cached.
+const echRetryAfter = new Map();
+function deferEchRetry(key) {
+    echRetryAfter.delete(key);
+    if (echRetryAfter.size >= 512) echRetryAfter.delete(echRetryAfter.keys().next().value);
+    echRetryAfter.set(key, Date.now() + 2000);
+}
 async function fetchRealEch(echDomain, clientIP) {
     echDomain = echDomain.toLowerCase().replace(/\.$/, '');
     // Cloudflare's public bootstrap is shared; custom ECH names may vary by ECS.
@@ -2120,14 +2161,18 @@ async function fetchRealEch(echDomain, clientIP) {
             }
         }
     } catch (e) {}
-    // 3. 上游查询（多上游校验式竞速：优先取含 ECH 的 HTTPS 记录，
-    //    不再单点依赖 dns.google；RFC3597 格式已由 parseSvcParamsFromData 兼容）
+    // A transient upstream failure is not a DNS negative answer. Suppress only
+    // repeat network attempts for this exact domain/ECS key, not positive cache hits.
+    const retryAt = echRetryAfter.get(cacheKey);
+    if (retryAt && Date.now() < retryAt) return null;
+    if (retryAt) echRetryAfter.delete(cacheKey);
     try {
-        let data = await queryUpstreamDNS(echDomain, 65, lookupIP, null, true);
+        const data = await queryUpstreamDNS(echDomain, 65, lookupIP, null, true);
         if (!data) {
-            await new Promise(r => setTimeout(r, 100));
-            data = await queryUpstreamDNS(echDomain, 65, lookupIP, null, true);
+            deferEchRetry(cacheKey);
+            return null;
         }
+        echRetryAfter.delete(cacheKey);
         if (data && data.Answer) {
             const rec = data.Answer.find(r => r.type === 65 && parseHttpsRecord(r.data)?.ech);
             if (rec) {
@@ -2143,7 +2188,7 @@ async function fetchRealEch(echDomain, clientIP) {
                 }
             }
         }
-    } catch {}
+    } catch { deferEchRetry(cacheKey); }
     return null;
 }
 
@@ -2571,8 +2616,8 @@ async function forwardQuery(body, upstreams = UPSTREAM_DNS_LIST, preferRecord = 
     const parsedQuery = inspectDnsWire(body);
     // Race valid complete DNS replies, not just the first HTTP-200 header.
     // A temporary DNS SERVFAIL is not a successful upstream resolution.
-    const requestUpstream = url =>
-        fetchWithTimeout(url, reqInit, 2000, async res => {
+    const requestUpstream = (url, signal) =>
+        fetchWithTimeout(url, { ...reqInit, signal }, 2000, async res => {
             if (!res.ok || !(res.headers.get('Content-Type') || '').toLowerCase().startsWith('application/dns-message')) {
                 throw new Error('upstream returned non-DNS response');
             }

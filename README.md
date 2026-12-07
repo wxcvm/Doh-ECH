@@ -384,7 +384,9 @@ python scripts/worker-quota.py
 python scripts/worker-quota.py --warn 80 --critical 95 --fail-on-warning
 ```
 
-默认免费额度为 100000 次/UTC 日，80% 告警、95% 严重、100% 耗尽。支持 `--limit` 自定义额度；输出包含预计剩余量、UTC 重置时间及各 Worker 的调用量。数据是 Analytics 估计值（可能采样、延迟，且不等同于完整计费记录）；最终额度以 Cloudflare Dashboard 为准。API 失败退出码为 2，启用 `--fail-on-warning` 时达到告警阈值退出码为 1。脚本不写入 Cloudflare、不生成 DNS 请求、不保存令牌。未配置自动执行或通知时，仅在手动运行时检查。
+默认免费额度为 100000 次/UTC 日，80% 告警、95% 严重、100% 耗尽。支持 `--limit` 自定义额度；输出包含预计剩余量、UTC 重置时间及各 Worker 的调用量。数据是 Analytics 估计值（可能采样、延迟，且不等同于完整计费记录）；最终额度以 Cloudflare Dashboard 为准。API 失败退出码为 2，启用 `--fail-on-warning` 时达到告警阈值退出码为 1。脚本不写入 Cloudflare、不生成 DNS 请求、不保存令牌。新增最近 15 分钟流量监测：默认达到 10000 次触发突增告警（可用 `--burst` 调整）；至少 5 分钟观察窗口内，若按近期速率推算将在 60 分钟内且在 UTC 重置前耗尽额度，也触发告警。速率预测不是承诺，不能识别所有突发或替代边缘限流。
+
+自动执行：将 `CF_ACCOUNT_ID` 和仅具备对应账户 Analytics Read 权限的 `CF_ANALYTICS_TOKEN` 放入 GitHub 仓库 Settings → Secrets and variables → Actions 的 secrets。合并到默认分支后，`Workers quota monitor` 工作流计划每 15 分钟检查一次，也可手动执行。告警时任务失败并生成 Job Summary，可在 GitHub 通知设置中启用 Actions 失败通知。缺少凭据或 API 失败会明确标记监控不可用，而不是显示零请求。定时任务可能延迟，不自动封禁客户端或更改套餐。不要将凭据写入源码。
 
 ### 私有运行监控
 
@@ -401,6 +403,12 @@ python scripts/worker-quota.py --warn 80 --critical 95 --fail-on-warning
 ### 均衡模式：国际地址与原生 HTTPS 缓存
 
 国际 A/AAAA/HTTPS 普通查询采用独立的 512 条 isolate 内正向报文缓存，并与国内缓存共享相同的 TTL、事务 ID 和空 EDNS0 处理规则。命中返回 `X-Cache: INTERNATIONAL_HIT`；国际查询不会注入国内 ECS。仅缓存完整、含请求类型地址的正常应答，不缓存负应答、DNSSEC DO、非空 OPT 或回退结果；国际 HTTPS 仅缓存符合条件的原生 HTTPS/CNAME 应答，国内 HTTPS 仍不缓存。国内外缓存独立计数，`/monitor` 可查看各自的命中率。国际地址查询也优先完整有效地址，国内规则和其他模式不变。缓存降低 DNS 重复查询耗时，不保证实际网站/CDN 连接速度。
+
+### 上游兼容性与 IPv6 验证
+
+上游 `nocf6` 默认值为 `false`，本项目旧模式仍为 `true`；均衡模式保留原生 AAAA/HTTPS 记录，不受旧模式的 `no6`、`nocf6` 影响。不要将上游默认值直接等同于更低延迟。先对照同一客户端网络的 IPv4/IPv6 连通性、DNS P50/P95、证书验证和实际网页加载，再决定是否调整默认配置。Meta AI 等新增域名应独立验证原生解析与服务端 ECH 配置；缺失增强规则不代表原生 DNS 不支持。
+
+性能脚本在 stderr 输出各端点的 DNS 结果分类计数（HTTP 状态、DNS RCODE、传输或解析错误、有效记录、NODATA 等），JSON 样本继续输出到 stdout。汇总不输出原始异常、URL 或客户端地址。在线 A/B 对比的是实际部署版本，不等同于当前 PR 源码测试；应同时检查两端失败率与正向样本构成，不能仅凭平均或中位延迟判断改进。
 
 ### 国内外均衡模式实测
 

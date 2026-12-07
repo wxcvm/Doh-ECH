@@ -634,6 +634,27 @@ for (const [name, group] of [['www.taobao.com','domestic'],['www.example.cn','do
   assert.equal(value.policy,'balanced-'+group);
   assert.deepEqual(value.answers,['203.0.113.17']);
 }
+// Balanced mode must preserve native IPv6 even when enhancement switches are supplied.
+for (const name of ['www.meta.ai', 'dl.google.com', 'www.cloudflare.com']) {
+  const params = daily + '&nocf6=true&no6=true&cnEcs=off';
+  const nativeAAAA = await apiAnswer(name, 'AAAA', params);
+  assert.equal(nativeAAAA.policy, 'balanced-international', name);
+  assert.deepEqual(nativeAAAA.answers, ['2001:db8::17'], name);
+  const rr = Buffer.from('c00c001c00010000003c001020010db8000000000000000000000017', 'hex');
+  binaryReplyOverride = q => {
+    const reply = Buffer.from(q);
+    reply.writeUInt16BE(0x8180, 2);
+    reply.writeUInt16BE(1, 6);
+    return Buffer.concat([reply, rr]);
+  };
+  try {
+    const packet = await wireAnswer(name, 28, params);
+    assert.equal(packet.readUInt16BE(6), 1, name);
+    assert.deepEqual(packet.subarray(question(name, 28).length), rr, name);
+  } finally {
+    binaryReplyOverride = null;
+  }
+}
 const beforeDaily=wireCalls().length;
 const dailyEdns=question('www.example.cn',65,{ednsDo:true});
 const dailyReply=Buffer.from(await (await request('/ech?'+daily,{method:'POST',headers:{'Content-Type':'application/dns-message'},body:dailyEdns})).arrayBuffer());

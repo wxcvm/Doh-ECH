@@ -57,13 +57,32 @@ const BALANCED_CN_SUFFIXES = new Set([
     "bytecdn.cn","snssdk.com","tencent.com","weixin.com",
     "taobaocdn.com","tbcdn.cn","jdcdn.com","126.net","tudou.com"
 ]);
+const TEXT_DECODER = new TextDecoder();
+const HEX_BYTES = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+function bytesToHex(bytes) {
+    let out = '';
+    for (let i = 0; i < bytes.length; i++) out += HEX_BYTES[bytes[i]];
+    return out;
+}
+function sameLabels(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+}
 function balancedDomestic(domain) {
     if (!cnDomainSet) cnDomainSet = new Set(CN_DOMAIN_SUFFIXES);
-    if (DIRECT_DOMAINS.some(d => domain === d || domain.endsWith("." + d))) return false;
-    for (let d = domain; d; d = d.includes('.') ? d.slice(d.indexOf('.') + 1) : '') {
-        if (BALANCED_CN_SUFFIXES.has(d)) return true;
+    for (let d = domain; ; ) {
+        if (DIRECT_DOMAIN_SET.has(d)) return false;
+        const i = d.indexOf('.');
+        if (i === -1) break;
+        d = d.slice(i + 1);
     }
-    return isCNDomain(domain);
+    for (let d = domain; ; ) {
+        if (BALANCED_CN_SUFFIXES.has(d) || cnDomainSet.has(d) || cnDomainSet.has('.' + d)) return true;
+        const i = d.indexOf('.');
+        if (i === -1) return false;
+        d = d.slice(i + 1);
+    }
 }
 
 // Auto only for clients Cloudflare locates in mainland China; explicit on/off is available.
@@ -72,9 +91,9 @@ function balancedEcsIP(config, clientIP) {
     if (config.cnEcs === 'off' || (config.cnEcs !== 'on' && config.clientCountry !== 'CN')) return '';
     return ecsPrefix(clientIP) ? clientIP : '';
 }
-function addBalancedEcs(rawBuffer, clientIP) {
+function addBalancedEcs(rawBuffer, clientIP, parsed = null) {
     const prefix = ecsPrefix(clientIP);
-    const parsed = inspectDnsWire(rawBuffer);
+    if (!parsed) parsed = inspectDnsWire(rawBuffer);
     if (!prefix || !parsed || parsed.questions.length !== 1 || parsed.questions[0].compressed ||
         ![1,28,65].includes(parsed.questions[0].type) || parsed.questions[0].qclass !== 1) return null;
     const src = new Uint8Array(rawBuffer), view = new DataView(rawBuffer);
@@ -96,8 +115,8 @@ function addBalancedEcs(rawBuffer, clientIP) {
     new DataView(out.buffer).setUint16(base.length-2,option.length);
     return {body:out.buffer, originalOpt:!!ar, option};
 }
-function stripBalancedEcs(packet, injection) {
-    const parsed=inspectDnsWire(packet);
+function stripBalancedEcs(packet, injection, parsed = null) {
+    if (!parsed) parsed = inspectDnsWire(packet);
     if (!parsed) return null;
     const bytes=new Uint8Array(packet), v=new DataView(packet), opt=parsed.opt;
     // Reject temporary/EDNS errors and retry the unchanged domestic request.
@@ -176,7 +195,7 @@ async function monitoredDoH(req,injectEch,ctx,clientIP,env){
         const taggedRoute=response.headers.get('X-DNS-Route');
         if(['domestic','international','domestic_fallback'].includes(taggedRoute))route=taggedRoute;
         if(!response.ok){m.httpErrors++;outcome='http_error';return response;}
-        if((response.headers.get('Content-Type')||'').startsWith('application/dns-message')){
+        if((response.headers.get('Content-Type')||'').toLowerCase().startsWith('application/dns-message')){
             const body=await response.arrayBuffer();
             const packet=inspectDnsWire(body);
             const code=packet?(packet.flags&15)|((packet.opt?.ttl>>>24)<<4):'invalid';
@@ -207,17 +226,22 @@ async function monitoredDoH(req,injectEch,ctx,clientIP,env){
         }catch{}
     }
 }
-function balancedCacheKey(raw, prefix, p, types=[1,28]) {
+const BALANCED_CACHE_TYPES = [1, 28, 65];
+const HTTPS_CACHE_TYPES = [65];
+function isBalancedCacheableQuery(raw, p, types=[1,28]) {
+    if(!p || p.questions.length!==1 || p.questions[0].compressed || p.questions[0].qclass!==1 || !types.includes(p.questions[0].type)) return false;
     const v=new DataView(raw);
-    if(!p || p.questions.length!==1 || p.questions[0].compressed || p.questions[0].qclass!==1 || !types.includes(p.questions[0].type) ||
-        v.getUint16(2)!==0x0100 || v.getUint16(6) || v.getUint16(8)) return '';
+    if(v.getUint16(2)!==0x0100 || v.getUint16(6) || v.getUint16(8)) return false;
     const ar=v.getUint16(10),opt=p.opt;
     // Empty EDNS0 is common in DNS clients. Keep its exact payload size and bytes
     // in the key; cookies, ECS, DO, other options and signed queries bypass.
-    if(ar>1 || (ar===1 && (!opt || opt.start!==p.questionEnd || opt.end!==raw.byteLength ||
-        opt.rdlength!==0 || opt.ttl!==0)))return '';
+    return !(ar>1 || (ar===1 && (!opt || opt.start!==p.questionEnd || opt.end!==raw.byteLength ||
+        opt.rdlength!==0 || opt.ttl!==0)));
+}
+function balancedCacheKey(raw, prefix, p, types=[1,28]) {
+    if(!isBalancedCacheableQuery(raw,p,types)) return '';
     // Exact question and OPT bytes retain DNS 0x20 case; only transaction ID is excluded.
-    return prefix+'|'+Array.from(new Uint8Array(raw).subarray(2)).join(',');
+    return prefix+'|'+bytesToHex(new Uint8Array(raw,2));
 }
 function balancedCacheRead(cache,key,id) {
     const entry=cache.get(key);
@@ -237,9 +261,9 @@ function balancedCacheRead(cache,key,id) {
     for(const offset of entry.offsets)v.setUint32(offset,v.getUint32(offset)-age);
     return out;
 }
-function stripUnrequestedEmptyOpt(packet,clientOpt) {
+function stripUnrequestedEmptyOpt(packet,clientOpt,parsed=null) {
     if(clientOpt)return packet;
-    const p=inspectDnsWire(packet);
+    const p=parsed||inspectDnsWire(packet);
     if(!p||p.optCount!==1||!p.opt)return packet;
     const v=new DataView(packet);
     // An empty OPT added by an upstream is not useful to a client that did not
@@ -261,30 +285,31 @@ function balancedNegativeEntry(packet,type,clientOpt,stored) {
     if(ar && (!clientOpt || p.optCount!==1 || !p.opt || p.opt.rdlength!==0 || p.opt.ttl!==0 || p.opt.end!==packet.byteLength))return null;
     const answers=p.records.slice(0,an),soa=p.records[an];
     if(!soa || soa.type!==6 || soa.rrclass!==1 || !Number.isInteger(soa.minimum))return null;
-    let target=p.questions[0].key;
-    const seen=new Set([target]),remaining=[...answers];
+    let target=p.questions[0].labels;
+    const seen=[target],remaining=[...answers];
     while(remaining.length){
-        const i=remaining.findIndex(r=>r.owner===target && r.type===5 && r.rrclass===1 && r.target);
+        const i=remaining.findIndex(r=>r.type===5 && r.rrclass===1 && r.targetLabels && sameLabels(r.ownerLabels,target));
         if(i<0)return null;
         const [r]=remaining.splice(i,1);
-        target=r.target;
-        if(seen.has(target))return null;
-        seen.add(target);
+        target=r.targetLabels;
+        if(seen.some(s=>sameLabels(s,target)))return null;
+        seen.push(target);
     }
-    const zone=JSON.parse(soa.owner),name=JSON.parse(target);
+    const zone=soa.ownerLabels,name=target;
     if(!zone.length || zone.length>name.length || !zone.every((label,i)=>label===name[name.length-zone.length+i]))return null;
     const records=[...answers,soa];
-    const ttl=Math.min(30,soa.minimum,...records.map(r=>r.ttl>=0x80000000?0:r.ttl));
+    const minimum=soa.minimum>=0x80000000?0:soa.minimum;
+    const ttl=Math.min(30,minimum,...records.map(r=>r.ttl>=0x80000000?0:r.ttl));
     if(!ttl)return null;
     const copy=packet.slice(0);
     // Bound downstream negative lifetime as well as local retention.
     new DataView(copy).setUint32(soa.ttlOffset,ttl);
     return {packet:copy,stored,ttl,offsets:records.map(r=>r.ttlOffset),negative:true};
 }
-function balancedCacheWrite(cache,key,packet,type,clientOpt,stored=Date.now(),allowNegative=false) {
+function balancedCacheWrite(cache,key,packet,type,clientOpt,stored=Date.now(),allowNegative=false,parsed=null) {
     if(!key)return 'bypass-query';
     if(packet.byteLength>4096)return 'reject-size';
-    const p=inspectDnsWire(packet),v=new DataView(packet);
+    const p=parsed||inspectDnsWire(packet),v=new DataView(packet);
     if(!p)return 'reject-parse';
     // Keep AD responses out of this short-lived cache: without DNSSEC records
     // we cannot prove that the signature remains valid for the cached lifetime.
@@ -292,7 +317,7 @@ function balancedCacheWrite(cache,key,packet,type,clientOpt,stored=Date.now(),al
     if(p.flags&0x0020)return 'reject-ad';
     if(p.flags&0x000f)return 'reject-rcode';
     const an=v.getUint16(6),ns=v.getUint16(8),ar=v.getUint16(10);
-    if(allowNegative && [28,65].includes(type) && !p.records.slice(0,an).some(r=>r.type===type)) {
+    if(allowNegative && (type===28 || type===65) && !p.records.slice(0,an).some(r=>r.type===type)) {
         const negative=balancedNegativeEntry(packet,type,clientOpt,stored);
         if(negative){
             cache.delete(key);if(cache.size>=512)cache.delete(cache.keys().next().value);
@@ -345,7 +370,7 @@ async function forwardBalancedCore(rawBuffer, domain, config, clientIP, domestic
     const parsed=inspectDnsWire(rawBuffer);
     const cache=domestic?domesticWireCache:internationalWireCache;
     // Cache native positive HTTPS records under the same exact wire/ECS key as addresses.
-    const key=balancedCacheKey(rawBuffer,ecsPrefix(ecs)||'none',parsed,[1,28,65]);
+    const key=balancedCacheKey(rawBuffer,ecsPrefix(ecs)||'none',parsed,BALANCED_CACHE_TYPES);
     const id=new DataView(rawBuffer).getUint16(0);
     let hit=key&&balancedCacheRead(cache,key,id);
     const pendingKey=key&&(domestic?'cn|':'intl|')+key;
@@ -366,30 +391,30 @@ async function forwardBalancedCore(rawBuffer, domain, config, clientIP, domestic
     if(pendingKey)balancedPending.set(pendingKey,(balancedPending.get(pendingKey)||0)+1);
     try {
     // Native HTTPS records need complete replies; only ordinary positive queries are cacheable.
-    const preferRecord=!!key || !!balancedCacheKey(rawBuffer,'none',parsed,[65]);
+    const preferRecord=!!key || isBalancedCacheableQuery(rawBuffer,parsed,HTTPS_CACHE_TYPES);
     const type=key?parsed.questions[0].type:0;
     const clientOpt=!!parsed?.opt;
     if(domestic) {
-        const injection=addBalancedEcs(rawBuffer,ecs);
+        const injection=addBalancedEcs(rawBuffer,ecs,parsed);
         if(injection) {
             runtimeMetrics.ecs.wireAttempts++;
-            const result=await forwardQuery(injection.body,BALANCED_CN_WIRE,preferRecord,injection);
-            const candidate=await result.arrayBuffer();
-            const packet=(new DataView(candidate).getUint16(2)&15)===2?null:candidate;
-            if(packet) {runtimeMetrics.ecs.wireAccepted++;const status=balancedCacheWrite(cache,key,packet,type,clientOpt);return dnsResponse(packet,{'X-DNS-Cache-Status':status});}
+            const result=await forwardQueryPacket(injection.body,BALANCED_CN_WIRE,preferRecord,injection);
+            const packet=(new DataView(result.packet).getUint16(2)&15)===2?null:result.packet;
+            if(packet) {runtimeMetrics.ecs.wireAccepted++;const status=balancedCacheWrite(cache,key,packet,type,clientOpt,Date.now(),false,result.parsed);return dnsResponse(packet,{'X-DNS-Cache-Status':status});}
             runtimeMetrics.ecs.wireRetries++;
         }
     }
-    const result = await forwardQuery(rawBuffer, domestic ? BALANCED_CN_WIRE : BALANCED_INTL_WIRE,preferRecord);
-    const upstreamPacket = await result.arrayBuffer();
+    const result = await forwardQueryPacket(rawBuffer, domestic ? BALANCED_CN_WIRE : BALANCED_INTL_WIRE,preferRecord,null,parsed);
+    const upstreamPacket = result.packet;
     if (domestic && (new DataView(upstreamPacket).getUint16(2) & 15) === 2) {
         runtimeMetrics.routing.fallback++;
-        const fallback = await forwardQuery(rawBuffer, BALANCED_INTL_WIRE,preferRecord);
-        return dnsResponse(await fallback.arrayBuffer(),{'X-DNS-Route':'domestic_fallback','X-DNS-Cache-Status':'bypass-fallback'});
+        const fallback = await forwardQueryPacket(rawBuffer, BALANCED_INTL_WIRE,preferRecord,null,parsed);
+        return dnsResponse(fallback.packet,{'X-DNS-Route':'domestic_fallback','X-DNS-Cache-Status':'bypass-fallback'});
     }
-    const packet=stripUnrequestedEmptyOpt(upstreamPacket,clientOpt);
+    const packet=stripUnrequestedEmptyOpt(upstreamPacket,clientOpt,result.parsed);
+    const packetParsed=packet===upstreamPacket?result.parsed:null;
     // Do not cache a no-ECS retry under a personalized ECS key, or an international fallback.
-    const status=!ecs?balancedCacheWrite(cache,key,packet,type,clientOpt,Date.now(),domestic):'bypass-ecs-retry';
+    const status=!ecs?balancedCacheWrite(cache,key,packet,type,clientOpt,Date.now(),domestic,packetParsed):'bypass-ecs-retry';
     return dnsResponse(packet,{'X-DNS-Cache-Status':status});
     } finally {
         if(pendingKey) {
@@ -402,8 +427,15 @@ async function forwardBalancedCore(rawBuffer, domain, config, clientIP, domestic
 const DIRECT_JSON = ["https://cloudflare-dns.com/dns-query"];
 const DIRECT_WIRE = ["https://cloudflare-dns.com/dns-query"];
 const DIRECT_DOMAINS = ["google.com","google.com.hk","google.com.tw","google.co.jp","google.co.uk","google.de","google.fr","google.com.sg","googleapis.com","gstatic.com","googleusercontent.com","recaptcha.net","googlesource.com","gvt1.com","gvt2.com","x.com","twitter.com","t.co","twimg.com","twitterstatic.com"];
+const DIRECT_DOMAIN_SET = new Set(DIRECT_DOMAINS);
 function isNativeDirect(domain, config) {
-    return config.enhance === "direct" && DIRECT_DOMAINS.some(d => domain === d || domain.endsWith("."+d));
+    if (config.enhance !== "direct") return false;
+    for (let d = domain; ; ) {
+        if (DIRECT_DOMAIN_SET.has(d)) return true;
+        const i = d.indexOf('.');
+        if (i === -1) return false;
+        d = d.slice(i + 1);
+    }
 }
 // Explicit per-client pins, never shared or inferred from another user's network.
 function localDirectPins(domain, type, config) {
@@ -532,8 +564,14 @@ let cnRetryAt = 0;
 globalThis.__workerStartTime = globalThis.__workerStartTime || Date.now();
 const CN_DOMAIN_CACHE_TTL = 7 * 24 * 3600 * 1000;   // 每7天更新CN列表
 const cacheMap = new Map();
+function boundedCacheSet(map, key, value, maxSize) {
+    map.delete(key);
+    if (map.size >= maxSize) map.delete(map.keys().next().value);
+    map.set(key, value);
+}
 function rememberCacheEntry(key, entry) {
-    if (cacheMap.size > 20000) {
+    cacheMap.delete(key);
+    if (cacheMap.size >= 20000) {
         for (const k of cacheMap.keys()) {
             cacheMap.delete(k);
             if (cacheMap.size <= 15000) break;
@@ -541,15 +579,33 @@ function rememberCacheEntry(key, entry) {
     }
     cacheMap.set(key, entry);
 }
+const TEXT_ENCODER = new TextEncoder();
+async function verifyBearerToken(headerValue, expectedToken) {
+    if (typeof headerValue !== 'string' || typeof expectedToken !== 'string' || !expectedToken) return false;
+    const [a, b] = await Promise.all([
+        crypto.subtle.digest('SHA-256', TEXT_ENCODER.encode(headerValue)),
+        crypto.subtle.digest('SHA-256', TEXT_ENCODER.encode('Bearer ' + expectedToken))
+    ]);
+    if (typeof crypto.subtle.timingSafeEqual === 'function') {
+        return crypto.subtle.timingSafeEqual(a, b);
+    }
+    const ab = new Uint8Array(a), bb = new Uint8Array(b);
+    let diff = 0;
+    for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
+    return diff === 0;
+}
 const ECH_CACHE_TTL = 3600 * 1000;              //ech缓存1小时
 const SUB_CACHE_TTL =  24 * 3600 * 1000;      //订阅缓存1天
+const MAX_SUB_CACHE = 32;
 const subCache = new Map();
 const RANDOM_IPV6_COUNT = 2;                  // 每个前缀生成 2 个随机 IP
 const PREFIX_CACHE_TTL = 24 * 3600 * 1000;       // 前缀缓存24小时
+const MAX_PREFIX_CACHE = 512;
 const prefixCache = new Map();
 const MAX_PRESCREEN = 10;//候选记录最多条目
 const MAX_FINAL = 6;//记录最终返回最多条目
 const HOSTS_CACHE_TTL =24 * 3600 * 1000;   // hosts 缓存24小时
+const MAX_HOSTS_CACHE = 32;
 const hostsCache = new Map();
 // 延迟编译 CIDR 
 let compiledMeta = null, compiledCF = null;
@@ -574,8 +630,10 @@ function buildConfig(url, headers = null) {
         mandatory: get('mandatory', 'X-Mandatory') || 'alpn',
         nocf6: get('nocf6', 'X-NoCF6') || 'true'
     };
-    config.ip4 = prescreenIpList(config.ip4);//预筛选
-    config.ip6 = prescreenIpList(config.ip6);
+    if (config.enhance !== 'balanced') {
+        config.ip4 = prescreenIpList(config.ip4);//预筛选
+        config.ip6 = prescreenIpList(config.ip6);
+    }
     return config;
 }
 // ===================== Worker 入口 =====================
@@ -587,7 +645,7 @@ function scheduleRuntimeWarmup(ctx) {
     nextWarmupAt = now + 60_000;
     ctx.waitUntil(Promise.allSettled([
         ensureCNDomainSet(),
-        fetchRealEch('cloudflare-ech.com', ''),
+        fetchRealEch('cloudflare-ech.com', '', ctx),
         getBuiltinRulesMap()
     ]));
 }
@@ -610,7 +668,7 @@ export default {
         if (url.pathname === '/monitor') return new Response(getMonitorHtml(),{headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'}});
         if (url.pathname === '/log') {
             // Debug information is private: fail closed if no admin token is configured.
-            if (!env?.DOH_ADMIN_TOKEN || req.headers.get('Authorization') !== 'Bearer ' + env.DOH_ADMIN_TOKEN) {
+            if (!await verifyBearerToken(req.headers.get('Authorization'), env?.DOH_ADMIN_TOKEN)) {
                 return new Response('Not Found', { status: 404 });
             }
             return handleLogsRequest();
@@ -627,7 +685,7 @@ export default {
             });
         }
         const clientIP = url.searchParams.get('clientIp') || req.headers.get('X-ClientIP') || req.headers.get('CF-Connecting-IP') || '';
-        if (url.pathname === '/api/query') return handleApiQuery(url, clientIP, env, req.cf?.country || '');
+        if (url.pathname === '/api/query') return handleApiQuery(url, clientIP, env, req.cf?.country || '', ctx);
         if (url.pathname === '/ech' || url.pathname === '/dns-query') return monitoredDoH(req, true, ctx, clientIP, env);
         if (url.pathname === '/doh') return monitoredDoH(req, false, ctx, clientIP, env);
         if (url.pathname === '/' || url.pathname === '/index.html') {
@@ -652,12 +710,11 @@ export default {
     // Cron 定时预热：保持缓存热状态（国内域名库/ECH/规则），避免冷启动首请求降速
     async scheduled(controller, env, ctx) {
         ctx.waitUntil(ensureCNDomainSet());
-        ctx.waitUntil(fetchRealEch('cloudflare-ech.com', ''));
+        ctx.waitUntil(fetchRealEch('cloudflare-ech.com', '', ctx));
         ctx.waitUntil(getBuiltinRulesMap());
         // Warm this deployment's resolver caches, never a hardcoded third-party host.
         ctx.waitUntil(Promise.allSettled([
             queryUpstreamDNS('example.com', 1),
-            queryUpstreamDNS('cloudflare-ech.com', 65),
             queryUpstreamDNS('taobao.com', 1)
         ]));
     }
@@ -705,7 +762,7 @@ async function handleDoHRequest(req, injectEch, ctx, clientIP, env) {
     config.clientCountry = req.cf?.country || '';
     if (!config.clientIp) config.clientIp = clientIP;
     // Pure forwarding must not fetch user-provided subscription URLs.
-    if (injectEch && config.enhance !== 'balanced') await applySubConfig(config, env);
+    if (injectEch && config.enhance !== 'balanced') await applySubConfig(config, env, ctx);
 
     if (req.method === 'POST') {
         const contentType = (req.headers.get('Content-Type') || '').toLowerCase();
@@ -719,8 +776,8 @@ async function handleDoHRequest(req, injectEch, ctx, clientIP, env) {
         const res = await forwardQuery(buf);
         return dnsResponse(await res.arrayBuffer());
     }
-    if (req.method === 'GET' && url.searchParams.get('dns')) {
-        const dnsParam = url.searchParams.get('dns');
+    const dnsParam = req.method === 'GET' ? url.searchParams.get('dns') : null;
+    if (dnsParam) {
         if (!/^[A-Za-z0-9_-]+={0,2}$/.test(dnsParam) || dnsParam.length > 8192) {
             return json({ error: 'Invalid base64url DNS query' }, 400);
         }
@@ -730,7 +787,10 @@ async function handleDoHRequest(req, injectEch, ctx, clientIP, env) {
         let buf;
         try {
             if (raw.length > 8192) throw new Error('too long');
-            buf = Uint8Array.from(atob(raw), c => c.charCodeAt(0)).buffer;
+            const bin = atob(raw);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            buf = bytes.buffer;
         } catch (e) {
             return new Response(JSON.stringify({ error: 'Invalid ?dns= parameter', hint: 'RFC8484 base64url 编码的 DNS 报文，长度上限 8192' }, null, 2), {
                 status: 400,
@@ -800,7 +860,7 @@ async function handleDnsQuery(rawBuffer, config, ctx, clientIP) {
         // 假名处理
         if (qName === "cf.ech" || qName === "fb.ech") {
             if (qType === 65) {
-                const result = await buildFakeEchResponse(config, qName, clientIP, qName === "cf.ech");
+                const result = await buildFakeEchResponse(config, qName, clientIP, qName === "cf.ech", ctx);
                 return dnsResponseFromResult(id, rawQName, 65, result, echoEdns);
             }
             return dnsResponse(createMultiAnsResponse(id, qName, qType, [], 3600, echoEdns));
@@ -814,6 +874,7 @@ async function handleDnsQuery(rawBuffer, config, ctx, clientIP) {
             return dnsResponse(await res.arrayBuffer());
         }
 
+        const typeName = qType === 28 ? 'AAAA' : (qType === 65 ? 'HTTPS' : 'A');
         const isStaticCF = CF_STATIC_DOMAINS.some(d => qName === d || qName.endsWith("." + d));
         const isStaticMeta = META_DOMAINS.some(d => qName === d || qName.endsWith("." + d));
 
@@ -822,7 +883,7 @@ async function handleDnsQuery(rawBuffer, config, ctx, clientIP) {
             // 关键：缓存键不含任何参数维度，因此只有"结果与参数无关"的请求才允许读写缓存，
             // 否则带 ip4/ip6/no6/enhance/rules/alpn 的请求会污染全站缓存（或反过来被默认结果屏蔽）。
             // 缓存体固定为 ID=0、不含 OPT 的规范形式：读取时再回写事务 ID、按需追加 OPT。
-            const cacheable = caseNeutral && isCacheableStaticRequest(qName, config, qType === 28 ? 'AAAA' : qType === 1 ? 'A' : 'HTTPS');
+            const cacheable = caseNeutral && isCacheableStaticRequest(qName, config, typeName);
             const cKey = cacheable ? `ech-v3:${qName}:${qType}` : null;
             if (cKey) {
                 const cached = balancedCacheRead(DOH_GET_CACHE, cKey, id);
@@ -841,22 +902,20 @@ async function handleDnsQuery(rawBuffer, config, ctx, clientIP) {
                     }
                 } catch (e) {}
             }
-            const result = await resolveDNS(qName, qType === 28 ? 'AAAA' : (qType === 65 ? 'HTTPS' : 'A'), config, clientIP);
+            const result = await resolveDNS(qName, typeName, config, clientIP, ctx);
             if (!cKey) return dnsResponseFromResult(id, rawQName, qType, result, echoEdns);
             const canonical = buildDnsResponseBody(0, rawQName, qType, result, false);
-            if (cKey) {
-                balancedCacheWrite(DOH_GET_CACHE, cKey, canonical, qType, false);
-                const entry = DOH_GET_CACHE.get(cKey);
-                if (entry) {
-                    try {
-                        await caches.default.put(`https://dns-cache/ech-v3/${qName}:${qType}`, new Response(canonical, {
-                            headers: { 'Cache-Control': `public, max-age=${entry.ttl}, s-maxage=${entry.ttl}`, 'X-DNS-Stored-At': String(entry.stored) }
-                        }));
-                    } catch (e) {}
-                }
+            balancedCacheWrite(DOH_GET_CACHE, cKey, canonical, qType, false);
+            const entry = DOH_GET_CACHE.get(cKey);
+            if (entry) {
+                try {
+                    await caches.default.put(`https://dns-cache/ech-v3/${qName}:${qType}`, new Response(canonical, {
+                        headers: { 'Cache-Control': `public, max-age=${entry.ttl}, s-maxage=${entry.ttl}`, 'X-DNS-Stored-At': String(entry.stored) }
+                    }));
+                } catch (e) {}
             }
             const outBody = withDnsId(canonical, id);
-            return dnsResponse(echoEdns ? appendOpt(outBody) : outBody, cacheable ? { 'X-Cache': 'DOH_MISS' } : null);
+            return dnsResponse(echoEdns ? appendOpt(outBody) : outBody, { 'X-Cache': 'DOH_MISS' });
         }
 
         // Unmatched ordinary names in rule mode retain native HTTPS records.
@@ -867,11 +926,11 @@ async function handleDnsQuery(rawBuffer, config, ctx, clientIP) {
             return dnsResponse(await res.arrayBuffer());
         }
 
-        const resolved = await resolveDNS(qName, qType === 28 ? 'AAAA' : (qType === 65 ? 'HTTPS' : 'A'), config, clientIP);
+        const resolved = await resolveDNS(qName, typeName, config, clientIP, ctx);
         if (resolved.error) return forwardQuery(rawBuffer);
         return dnsResponseFromResult(id, rawQName, qType, resolved, echoEdns);
     } catch (e) {
-        console.error(e);
+        console.error(JSON.stringify({ event: 'doh_query_error', error: e instanceof Error ? e.message : String(e) }));
         return forwardQuery(rawBuffer);
     }
 }
@@ -952,7 +1011,7 @@ function isCacheableStaticRequest(domain, config, type) {
     return true;
 }
 
-async function handleApiQuery(url, clientIP, env, clientCountry = '') {
+async function handleApiQuery(url, clientIP, env, clientCountry = '', ctx = null) {
     const domain = url.searchParams.get('domain')?.toLowerCase().replace(/\.$/, '');
     const type = url.searchParams.get('type')?.toUpperCase() || 'A';
     if (!domain) return json({ error: '缺少 domain' }, 400);
@@ -960,7 +1019,7 @@ async function handleApiQuery(url, clientIP, env, clientCountry = '') {
     const config = buildConfig(url);
     config.clientCountry = clientCountry;
     if (!config.clientIp) config.clientIp = clientIP;
-    if (config.enhance !== 'balanced') await applySubConfig(config, env);
+    if (config.enhance !== 'balanced') await applySubConfig(config, env, ctx);
 
     // 静态域名 + 默认参数 = 可缓存预计算响应（结果不依赖 clientIp/ECS）
     const cacheable = isCacheableStaticRequest(domain, config, type);
@@ -984,7 +1043,7 @@ async function handleApiQuery(url, clientIP, env, clientCountry = '') {
     }
 
     try {
-        const result = await resolveDNS(domain, type, config, config.clientIp);
+        const result = await resolveDNS(domain, type, config, config.clientIp, ctx);
         if (result.httpsRecord) delete result.httpsRecord;
         const entry = cacheKey ? staticJsonEntry(result) : null;
         if (entry) {
@@ -1012,7 +1071,7 @@ async function handleApiQuery(url, clientIP, env, clientCountry = '') {
 }
 
 // ===================== 核心调度 =====================
-async function resolveDNS(domain, type, config, clientIP) {
+async function resolveDNS(domain, type, config, clientIP, ctx = null) {
     domain = domain.toLowerCase().replace(/\.$/, '');
     if (config.enhance === 'balanced') {
         const domestic = balancedDomestic(domain);
@@ -1071,7 +1130,7 @@ async function resolveDNS(domain, type, config, clientIP) {
         }
     // 静态域名（含 best 提升）的优选 IP
     if (effectiveCF || effectiveMeta) {
-        return handleStaticDomain(domain, type, config, effectiveCF, effectiveMeta, clientIP);
+        return handleStaticDomain(domain, type, config, effectiveCF, effectiveMeta, clientIP, ruleObj);
     }
     // 普通域名上游查询
     const dnsType = type === 'AAAA' ? 28 : 1;
@@ -1086,15 +1145,21 @@ async function resolveDNS(domain, type, config, clientIP) {
         // CF/Meta 域名
         if (owner === 'CF' || owner === 'META') {
             const usePreferredHints = isStaticCF || isStaticMeta || best;
-            const result = await buildStaticHttpsRecord(domain, config, clientIP, owner === 'CF', owner === 'META', usePreferredHints);
+            const result = await buildStaticHttpsRecord(domain, config, clientIP, owner === 'CF', owner === 'META', usePreferredHints, ctx);
             return cleanResult(result);
         }
 
         // 增强模式 (非CF/Meta)
-        if (config.enhance === 'full' ||
-            (config.enhance === 'rule' && await matchRule(domain, config))) {
-            const result = await buildEnhancedHttpsRecord(domain, config, clientIP);
+        if (config.enhance === 'full') {
+            const result = await buildEnhancedHttpsRecord(domain, config, clientIP, ctx);
             return cleanResult(result);
+        }
+        if (config.enhance === 'rule') {
+            const ruleObj = await matchRule(domain, config);
+            if (ruleObj) {
+                const result = await buildEnhancedHttpsRecord(domain, config, clientIP, ctx, ruleObj);
+                return cleanResult(result);
+            }
         }
         // 默认返回上游原始 HTTPS 记录，保留错误码、TTL 与全部记录。
         return await resolveFallbackRecord(domain, type, clientIP);
@@ -1110,7 +1175,7 @@ function cleanResult(result) {
 }
 
 // ===================== 静态域名 A/AAAA 处理 =====================
-async function handleStaticDomain(domain, type, config, isCF, isMeta, clientIP) {
+async function handleStaticDomain(domain, type, config, isCF, isMeta, clientIP, prematchedRule = undefined) {
     const doShuffle = config.shuffle !== 'false';
     let ips = [];
     
@@ -1150,9 +1215,11 @@ async function handleStaticDomain(domain, type, config, isCF, isMeta, clientIP) 
 
     // ----- 通用安全兜底：如果最终 IP 列表为空且未被屏蔽，从上游获取真实记录 -----
     if (ips.length === 0) {
-        const ruleObj = (config.enhance === 'rule' || config.enhance === 'full')
-            ? await matchRule(domain, config)
-            : null;
+        const ruleObj = prematchedRule !== undefined
+            ? prematchedRule
+            : ((config.enhance === 'rule' || config.enhance === 'full')
+                ? await matchRule(domain, config)
+                : null);
         if (!isTypeBlocked(type, ruleObj, config, isCF)) {
             const dnsType = type === 'AAAA' ? 28 : 1;
             const real = await resolveRealHints(domain, dnsType, clientIP);
@@ -1205,49 +1272,53 @@ async function buildHttpsRecord(domain, config, clientIP, options = {}) {
         isMeta = false,
         usePreferredHints = true,
         injectECH = false,
-        injectEnhance = false
+        injectEnhance = false,
+        ctx = null,
+        prematchedRule = undefined
     } = options;
 
     const alpn = config.alpn || 'h3,h2';
     const owner = isCF ? 'CF' : (isMeta ? 'META' : null);
     const mode = config.enhance || 'off';
-    const ruleObj = (mode === 'rule' || mode === 'full') ? await matchRule(domain, config) : null;
+    const ruleObj = prematchedRule !== undefined
+        ? prematchedRule
+        : ((mode === 'rule' || mode === 'full') ? await matchRule(domain, config) : null);
+
+    // 1. Apply the same address policy to hints and fallback, including CDN IPv4-only.
+    const block4 = isTypeBlocked('A', ruleObj, config, isCF);
+    const block6 = (owner && isDomainIpv4Only(domain)) || isTypeBlocked('AAAA', ruleObj, config, isCF);
 
     let ipv4 = [], ipv6 = [];
 
-    // 1. 收集 hints
-    if (ruleObj) {
-        if (ruleObj.ips.length > 0) {
-            ipv4 = ruleObj.ips.filter(ip => !ip.includes(':'));
-            ipv6 = ruleObj.ips.filter(ip => ip.includes(':'));
-        } else if (owner) {
-            const source = usePreferredHints ? 'preferred' : 'real';
-            const hints = await collectIpHints(domain, config, clientIP, owner, source);
-            ipv4 = hints.ipv4;
-            ipv6 = hints.ipv6;
-        }
+    // 2. 收集 hints（跳过已屏蔽的地址族，避免无效上游请求）
+    if (ruleObj && ruleObj.ips.length > 0) {
+        if (!block4) ipv4 = ruleObj.ips.filter(ip => !ip.includes(':'));
+        if (!block6) ipv6 = ruleObj.ips.filter(ip => ip.includes(':'));
     } else if (owner) {
         const source = usePreferredHints ? 'preferred' : 'real';
-        const hints = await collectIpHints(domain, config, clientIP, owner, source);
+        const hints = await collectIpHints(domain, config, clientIP, owner, source, { block4, block6, ruleObj });
         ipv4 = hints.ipv4;
         ipv6 = hints.ipv6;
     } else {
-        const hints = await collectIpHints(domain, config, clientIP, null, mode);
+        const hints = await collectIpHints(domain, config, clientIP, null, mode, { block4, block6, ruleObj });
         ipv4 = hints.ipv4;
         ipv6 = hints.ipv6;
     }
 
-    // 2. Apply the same address policy to hints and fallback, including CDN IPv4-only.
-    const block4 = isTypeBlocked('A', ruleObj, config, isCF);
-    const block6 = (owner && isDomainIpv4Only(domain)) || isTypeBlocked('AAAA', ruleObj, config, isCF);
     if (block4) ipv4 = [];
     if (block6) ipv6 = [];
 
-    // 3. 安全兜底
-    if (ipv4.length === 0 && !block4) {
+    // 3. 安全兜底（需要同时补全时并发请求）
+    const need4 = ipv4.length === 0 && !block4;
+    const need6 = ipv6.length === 0 && !block6;
+    if (need4 && need6) {
+        [ipv4, ipv6] = await Promise.all([
+            resolveRealHints(domain, 1, clientIP),
+            resolveRealHints(domain, 28, clientIP)
+        ]);
+    } else if (need4) {
         ipv4 = await resolveRealHints(domain, 1, clientIP);
-    }
-    if (ipv6.length === 0 && !block6) {
+    } else if (need6) {
         ipv6 = await resolveRealHints(domain, 28, clientIP);
     }
 
@@ -1275,8 +1346,8 @@ async function buildHttpsRecord(domain, config, clientIP, options = {}) {
     // 5. 注入 ECH
     if (injectECH && owner) {
         const info = isCF
-            ? await fetchRealEch(config.echDomain || 'cloudflare-ech.com', clientIP)
-            : await fetchMetaEch(domain, clientIP);
+            ? await fetchRealEch(config.echDomain || 'cloudflare-ech.com', clientIP, ctx)
+            : await fetchMetaEch(domain, clientIP, ctx);
         if (info?.ech) {
             paramMap.set('ech', info.ech);
             echSource = info.legacy ? 'legacy-meta' : 'dns';
@@ -1304,41 +1375,47 @@ async function buildHttpsRecord(domain, config, clientIP, options = {}) {
 }
 
 // ===================== HTTPS 记录构建 (CF/Meta) =====================
-async function buildStaticHttpsRecord(domain, config, clientIP, isCF, isMeta, usePreferredHints) {
+async function buildStaticHttpsRecord(domain, config, clientIP, isCF, isMeta, usePreferredHints, ctx = null) {
     return buildHttpsRecord(domain, config, clientIP, {
         isCF,
         isMeta,
         usePreferredHints,
         injectECH: true,
-        injectEnhance: false
+        injectEnhance: false,
+        ctx
     });
 }
 
 // ===================== HTTPS 记录增强构建(非CF/Meta) =====================
-async function buildEnhancedHttpsRecord(domain, config, clientIP) {
+async function buildEnhancedHttpsRecord(domain, config, clientIP, ctx = null, prematchedRule = undefined) {
     return buildHttpsRecord(domain, config, clientIP, {
         injectECH: false,
-        injectEnhance: true
+        injectEnhance: true,
+        ctx,
+        prematchedRule
     });
 }
 
 // ===================== 统一 IP hints 收集 =====================
-async function collectIpHints(domain, config, clientIP, owner, source) {
+async function collectIpHints(domain, config, clientIP, owner, source, options = {}) {
+    const { block4 = false, block6 = false, ruleObj: prematchedRule = undefined } = options;
     let ipv4 = [], ipv6 = [];
 
     // 规则匹配 (rule/full 优先)
     if (source === 'rule' || source === 'full') {
-        const ruleObj = await matchRule(domain, config);
+        const ruleObj = prematchedRule !== undefined ? prematchedRule : await matchRule(domain, config);
         if (ruleObj !== null) {
             const matchedIPs = ruleObj.ips;
-            ipv4 = matchedIPs.filter(ip => !ip.includes(':'));
-            ipv6 = matchedIPs.filter(ip => ip.includes(':'));
+            if (!block4) ipv4 = matchedIPs.filter(ip => !ip.includes(':'));
+            if (!block6) ipv6 = matchedIPs.filter(ip => ip.includes(':'));
             // 匹配到域名但 IP 为空时从上游获取
             if (ipv4.length === 0 && ipv6.length === 0) {
-                [ipv4, ipv6] = await Promise.all([
-                    resolveRealHints(domain, 1, clientIP),   // 在第二部分
-                    resolveRealHints(domain, 28, clientIP)
+                const [r4, r6] = await Promise.all([
+                    block4 ? [] : resolveRealHints(domain, 1, clientIP),
+                    block6 ? [] : resolveRealHints(domain, 28, clientIP)
                 ]);
+                ipv4 = r4;
+                ipv6 = r6;
             }
         }
     }
@@ -1346,28 +1423,33 @@ async function collectIpHints(domain, config, clientIP, owner, source) {
     // 优选 IP (preferred)
     if (source === 'preferred') {
         if (owner === 'CF') {
-            ipv4 = config.ip4 ? parseIpList(config.ip4, false) :
+            ipv4 = block4 ? [] :
+                (config.ip4 ? parseIpList(config.ip4, false) :
                 config.cfDomain ? (await resolveMultiDomainToIps(config.cfDomain, 1, clientIP, false, MAX_PRESCREEN)).map(bytesToIp) :
-                parseIpList(DEFAULT_CF_IP, false);
-            ipv6 = !isDomainIpv4Only(domain) ?
+                parseIpList(DEFAULT_CF_IP, false));
+            ipv6 = (!block6 && !isDomainIpv4Only(domain)) ?
                 (config.ip6 ? parseIpList(config.ip6, false) :
                 config.cfDomain ? (await resolveMultiDomainToIps(config.cfDomain, 28, clientIP, false, MAX_PRESCREEN)).map(formatIPv6FromBytes) :
                 parseIpList(DEFAULT_CF_IP6, false)) : [];
         } else {
-            ipv4 = config.metaIp4 ? parseIpList(config.metaIp4, false) :
+            ipv4 = block4 ? [] :
+                (config.metaIp4 ? parseIpList(config.metaIp4, false) :
                 config.metaDomain ? (await resolveMultiDomainToIps(config.metaDomain, 1, clientIP, false, MAX_PRESCREEN)).map(bytesToIp) :
-                parseIpList(DEFAULT_META_IP, false);
-            ipv6 = config.metaIp6 ? parseIpList(config.metaIp6, false) :
-                config.metaDomain ? (await resolveMultiDomainToIps(config.metaDomain, 28, clientIP, false, MAX_PRESCREEN)).map(formatIPv6FromBytes) : [];
+                parseIpList(DEFAULT_META_IP, false));
+            ipv6 = block6 ? [] :
+                (config.metaIp6 ? parseIpList(config.metaIp6, false) :
+                config.metaDomain ? (await resolveMultiDomainToIps(config.metaDomain, 28, clientIP, false, MAX_PRESCREEN)).map(formatIPv6FromBytes) : []);
         }
     }
 
     // 真实 IP (real / full 且未匹配)
     if ((source === 'real' || source === 'full') && ipv4.length === 0 && ipv6.length === 0) {
-        [ipv4, ipv6] = await Promise.all([
-            resolveRealHints(domain, 1, clientIP),
-            resolveRealHints(domain, 28, clientIP)
+        const [r4, r6] = await Promise.all([
+            block4 ? [] : resolveRealHints(domain, 1, clientIP),
+            block6 ? [] : resolveRealHints(domain, 28, clientIP)
         ]);
+        ipv4 = r4;
+        ipv6 = r6;
     }
 
     ipv4 = [...new Set(ipv4)].slice(0, MAX_FINAL);
@@ -1426,7 +1508,7 @@ async function getBuiltinRulesMap() {
                                 const entry = JSON.parse(cachedText);
                                 if (Array.isArray(entry.data) && entry.expire > Date.now()) {
                                     data = entry.data;
-                                    hostsCache.set(url, entry);
+                                    boundedCacheSet(hostsCache, url, entry, MAX_HOSTS_CACHE);
                                 }
                             } catch (e) {
                                 data = null;
@@ -1442,7 +1524,7 @@ async function getBuiltinRulesMap() {
                                     return result;
                                 });
                                 const entry = { data, expire: Date.now() + HOSTS_CACHE_TTL };
-                                hostsCache.set(url, entry);
+                                boundedCacheSet(hostsCache, url, entry, MAX_HOSTS_CACHE);
                                 await writeCache(cacheKey, JSON.stringify(entry), HOSTS_CACHE_TTL / 1000);
                             } catch (e) {
                                 retry = true;
@@ -1620,10 +1702,10 @@ function sortAndDedupeParams(params, ipv4Hints, ipv6Hints) {
 }
 
 // ===================== 假名 ECH 响应 =====================
-async function buildFakeEchResponse(config, domain, clientIP, isCF) {
+async function buildFakeEchResponse(config, domain, clientIP, isCF, ctx = null) {
     const owner = isCF ? 'CF' : 'META';
     const { ipv4, ipv6 } = await collectIpHints(domain, config, clientIP, owner, 'preferred');
-    const info = isCF ? await fetchRealEch(config.echDomain || 'cloudflare-ech.com', clientIP) : await fetchMetaEch('www.facebook.com', clientIP);
+    const info = isCF ? await fetchRealEch(config.echDomain || 'cloudflare-ech.com', clientIP, ctx) : await fetchMetaEch('www.facebook.com', clientIP, ctx);
     if (!info?.ech) return { domain, type: 'HTTPS', answers: [], rcode: 2, ttl: 0 };
     const params = [
         { key: 'alpn', val: config.alpn || 'h3,h2' },
@@ -1861,13 +1943,17 @@ async function resolveDomainToIp(domain, type = 1, clientIP) {
  * 带超时的 fetch：避免单个上游挂起拖垮竞速（超时视为失败，交给 Promise.any 切换）
  * 优化：2s 快速超时，减少等待时间
  */
-async function fetchWithTimeout(url, init = {}, timeoutMs = 2000, consume = response => response) {
+async function fetchWithTimeout(url, init = {}, timeoutMs = 2000, consume = response => response, outerSignal = null) {
+    if (outerSignal?.aborted) throw outerSignal.reason || new DOMException('Aborted', 'AbortError');
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onOuterAbort = () => controller.abort(outerSignal.reason);
+    if (outerSignal) outerSignal.addEventListener('abort', onOuterAbort, { once: true });
     try {
         return await consume(await fetch(url, { ...init, signal: controller.signal }));
     } finally {
         clearTimeout(timer);
+        if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
     }
 }
 
@@ -1934,14 +2020,15 @@ async function queryUpstreamDNS(name, type, clientIP = '', upstreamUrl = null, p
 
     runtimeMetrics.cache.json.misses++;
     let result;
+    const queryStr = '?' + params.toString();
     try {
-        result = await raceUpstreams(upstreamList, 'json', url =>
-            fetchWithTimeout(url + '?' + params.toString(), { headers: { Accept: 'application/dns-json' } }, 2000, async res => {
+        result = await raceUpstreams(upstreamList, 'json', (url, signal) =>
+            fetchWithTimeout(url + queryStr, { headers: { Accept: 'application/dns-json' } }, 2000, async res => {
                 if (!res.ok) throw new Error('upstream HTTP error');
                 const payload = await res.json();
                 if (!isUsableDnsJson(payload, type, name)) throw new Error('invalid upstream DNS answer');
                 return payload;
-            }),
+            }, signal),
             data => preferredDnsAnswer(data, type, preferEch),
             (a, b) => !a || (a.Status === 3 && b.Status === 0) ? b : a);
     } catch {
@@ -1998,7 +2085,7 @@ function isUsableDnsJson(data, type, requestedName) {
 /**
  * 校验式竞速：并发请求所有上游，优先返回包含指定 DNS 类型记录的响应；
  * 若所有上游均无该类型记录，则返回第一个成功响应（保持兜底行为）。
- * 优化：找到有效响应立即 resolve，不等待其他上游。
+ * 优化：找到有效响应立即 resolve，并取消其余在途竞速请求。
  */
 // Per-isolate, bounded health state for the configured upstreams only.
 // Fast valid answers avoid unnecessary subrequests; a slow/failing or incomplete answer
@@ -2009,7 +2096,7 @@ function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) 
     const key = url => kind + ':' + url;
     const score = url => {
         const h = upstreamHealth.get(key(url));
-        if (!h || now - h.updated > 60_000) return 150;
+        if (!h || now < h.updated || now - h.updated > 60_000) return 150;
         return h.latency + h.failures * 250;
     };
     const ordered = [...endpoints].sort((a, b) => score(a) - score(b));
@@ -2025,12 +2112,14 @@ function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) 
         if (queryType !== 65) return 100;
         return Math.max(25, Math.min(100, Math.round(100 - h.latency / 2)));
     };
+    const raceController = new AbortController();
     return new Promise((resolve, reject) => {
         let next = 0, pending = 0, timer = null, done = false, fallback = null;
         function finish(value, error) {
             if (done) return;
             done = true;
             clearTimeout(timer);
+            raceController.abort();
             if (error) reject(error); else resolve(value);
         }
         function launch() {
@@ -2051,7 +2140,10 @@ function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) 
                     updated: Date.now()
                 });
             };
-            Promise.resolve().then(() => run(url)).then(value => {
+            let attempt;
+            try { attempt = Promise.resolve(run(url, raceController.signal)); }
+            catch (err) { attempt = Promise.reject(err); }
+            attempt.then(value => {
                 record(true);
                 if (done) return;
                 pending--;
@@ -2060,8 +2152,9 @@ function raceUpstreams(endpoints, kind, run, preferred, betterFallback = (a, b) 
                 if (next < ordered.length) launch();
                 else if (!pending) finish(fallback);
             }, () => {
+                // Do not penalize a hedged upstream cancelled after another resolver won.
+                if (done || raceController.signal.aborted) return;
                 record(false);
-                if (done) return;
                 pending--;
                 if (next < ordered.length) launch();
                 else if (!pending) finish(fallback, fallback ? null : new Error('all upstreams failed'));
@@ -2083,14 +2176,14 @@ function preferredDnsAnswer(data, type, preferEch) {
  */
 // Meta does not consistently publish ECH in DNS. Prefer per-origin DNS data;
 // the existing legacy configuration remains a short-lived compatibility fallback.
-async function fetchMetaEch(domain, clientIP) {
+async function fetchMetaEch(domain, clientIP, ctx = null) {
     domain = domain.toLowerCase().replace(/\.$/, '');
     const key = `meta-legacy-v1:${domain}:${encodeURIComponent(ecsPrefix(clientIP) || 'none')}`;
     const cached = cacheMap.get(key);
     if (cached && cached.expire > Date.now()) {
         return { ech: META_ECH_CONFIG, ttl: Math.max(0, Math.floor((cached.expire - Date.now()) / 1000)), legacy: true };
     }
-    const info = await fetchRealEch(domain, clientIP);
+    const info = await fetchRealEch(domain, clientIP, ctx);
     if (info) return info;
     // Preserve the original compatibility behavior only for named Meta services.
     // An IP ownership probe is not evidence that a third-party origin accepts this key.
@@ -2100,7 +2193,7 @@ async function fetchMetaEch(domain, clientIP) {
     return { ech: META_ECH_CONFIG, ttl: 30, legacy: true };
 }
 
-async function fetchRealEch(echDomain, clientIP) {
+async function fetchRealEch(echDomain, clientIP, ctx = null) {
     echDomain = echDomain.toLowerCase().replace(/\.$/, '');
     // Cloudflare's public bootstrap is shared; custom ECH names may vary by ECS.
     const lookupIP = echDomain === 'cloudflare-ech.com' ? '' : clientIP;
@@ -2129,15 +2222,17 @@ async function fetchRealEch(echDomain, clientIP) {
             data = await queryUpstreamDNS(echDomain, 65, lookupIP, null, true);
         }
         if (data && data.Answer) {
-            const rec = data.Answer.find(r => r.type === 65 && parseHttpsRecord(r.data)?.ech);
-            if (rec) {
+            for (const rec of data.Answer) {
+                if (rec.type !== 65) continue;
                 const parsed = parseHttpsRecord(rec.data);
-                if (parsed && parsed.ech) {
+                if (parsed?.ech) {
                     const ttl = upstreamAnswerTtl(data, ECH_CACHE_TTL / 1000);
                     if (ttl > 0) {
                         const expire = Date.now() + ttl * 1000;
                         rememberCacheEntry(cacheKey, { value: parsed.ech, expire });
-                        writeCache(cacheUrl, JSON.stringify({ ech: parsed.ech, expire }), ttl);
+                        const write = writeCache(cacheUrl, JSON.stringify({ ech: parsed.ech, expire }), ttl);
+                        if (ctx?.waitUntil) ctx.waitUntil(write);
+                        else await write;
                     }
                     return { ech: parsed.ech, ttl };
                 }
@@ -2146,6 +2241,8 @@ async function fetchRealEch(echDomain, clientIP) {
     } catch {}
     return null;
 }
+
+const SVC_PARAM_NAMES = Object.fromEntries(Object.entries(SVC_PARAM_IDS).map(([k, v]) => [v, k]));
 
 /**
  * 通用 HTTPS 记录解析（支持两种格式）：
@@ -2190,24 +2287,27 @@ function parseSvcParamsFromData(dataStr) {
                 if (off + len > bytes.length) return [];
                 const valBytes = bytes.slice(off, off + len);
                 off += len;
-                const keyName = Object.keys(SVC_PARAM_IDS).find(k => SVC_PARAM_IDS[k] === key) || ('key' + key);
+                const keyName = SVC_PARAM_NAMES[key] || ('key' + key);
                 let val;
                 if (keyName === 'alpn') {
                     const ids = [];
                     let o = 0;
                     while (o < valBytes.length) {
                         const l = valBytes[o];
-                        ids.push(new TextDecoder().decode(valBytes.slice(o + 1, o + 1 + l)));
+                        if (l === 0 || o + 1 + l > valBytes.length) return [];
+                        ids.push(TEXT_DECODER.decode(valBytes.subarray(o + 1, o + 1 + l)));
                         o += 1 + l;
                     }
                     val = ids.join(',');
                 } else if (keyName === 'ipv4hint') {
+                    if (valBytes.length % 4 !== 0) return [];
                     const ips = [];
-                    for (let i = 0; i + 4 <= valBytes.length; i += 4) ips.push(Array.from(valBytes.slice(i, i + 4)).join('.'));
+                    for (let i = 0; i < valBytes.length; i += 4) ips.push(Array.from(valBytes.subarray(i, i + 4)).join('.'));
                     val = ips.join(',');
                 } else if (keyName === 'ipv6hint') {
+                    if (valBytes.length % 16 !== 0) return [];
                     const ips = [];
-                    for (let i = 0; i + 16 <= valBytes.length; i += 16) ips.push(formatIPv6(valBytes.slice(i, i + 16)));
+                    for (let i = 0; i < valBytes.length; i += 16) ips.push(formatIPv6(valBytes.subarray(i, i + 16)));
                     val = ips.join(',');
                 } else {
                     // ech 等二进制字段 → base64url（Workers 环境无 Buffer，用 btoa）
@@ -2362,7 +2462,7 @@ function encodeSvcParam(key, value) {
             valBuf = new Uint8Array(s.length);
             for (let i = 0; i < s.length; i++) valBuf[i] = s.charCodeAt(i);
         } catch (e) {
-            console.error('encodeSvcParam base64 error:', e);
+            console.error(JSON.stringify({ event: 'encode_svc_param_base64_error', error: e instanceof Error ? e.message : String(e) }));
             return null;
         }
     }
@@ -2401,9 +2501,15 @@ function parseDnsPacket(buf) {
     while (offset < buf.byteLength) {
         const len = v.getUint8(offset);
         if (len === 0) { offset++; break; }
-        if ((len & 0xC0) === 0xC0) { questionCompressed = true; offset += 2; break; }
+        if ((len & 0xC0) === 0xC0) {
+            if (offset + 2 > buf.byteLength) return null;
+            questionCompressed = true;
+            offset += 2;
+            break;
+        }
         offset++;
-        labels.push(new TextDecoder().decode(buf.slice(offset, offset + len)));
+        if (len > 63 || offset + len > buf.byteLength) return null;
+        labels.push(TEXT_DECODER.decode(new Uint8Array(buf, offset, len)));
         offset += len;
     }
     if (offset + 4 > buf.byteLength) return null;
@@ -2496,13 +2602,16 @@ function inspectDnsWire(buffer, details = false) {
         if (bytes.length < 12 || bytes.length > 65535) return null;
         function readName(start) {
             let cursor = start, end = null, length = 1, compressed = false;
-            const labels = [], visited = new Set();
+            const labels = [];
+            let visited = null;
             while (true) {
-                if (cursor >= bytes.length || visited.has(cursor)) throw new Error('invalid DNS name');
-                visited.add(cursor);
+                if (cursor >= bytes.length) throw new Error('invalid DNS name');
+                if (visited && visited.has(cursor)) throw new Error('invalid DNS name');
                 const size = bytes[cursor];
                 if ((size & 0xc0) === 0xc0) {
                     if (cursor + 1 >= bytes.length) throw new Error('truncated DNS pointer');
+                    if (!visited) visited = new Set();
+                    visited.add(cursor);
                     if (end === null) end = cursor + 2;
                     compressed = true;
                     cursor = ((size & 0x3f) << 8) | bytes[cursor + 1];
@@ -2510,44 +2619,55 @@ function inspectDnsWire(buffer, details = false) {
                 }
                 if (size & 0xc0) throw new Error('invalid DNS label');
                 cursor++;
-                if (size === 0) return { end: end ?? cursor, key: JSON.stringify(labels), compressed };
+                if (size === 0) return { end: end ?? cursor, labels, compressed };
                 length += size + 1;
                 if (length > 255 || cursor + size > bytes.length) throw new Error('truncated DNS label');
-                labels.push(String.fromCharCode(...bytes.subarray(cursor, cursor + size))
-                    .replace(/[A-Z]/g, c => c.toLowerCase()));
+                let label = '';
+                for (let j = cursor; j < cursor + size; j++) {
+                    const ch = bytes[j];
+                    label += String.fromCharCode(ch >= 65 && ch <= 90 ? ch + 32 : ch);
+                }
+                labels.push(label);
                 cursor += size;
             }
         }
+        const qdCount = view.getUint16(4);
+        const anCount = view.getUint16(6);
+        const nsCount = view.getUint16(8);
+        const arCount = view.getUint16(10);
+        const optThreshold = anCount + nsCount;
+        const recordCount = optThreshold + arCount;
         let offset = 12;
         const questions = [];
-        for (let i = 0; i < view.getUint16(4); i++) {
+        for (let i = 0; i < qdCount; i++) {
             const name = readName(offset);
             offset = name.end;
             if (offset + 4 > bytes.length) return null;
-            questions.push({ key: name.key, compressed: name.compressed,
+            questions.push({ labels: name.labels, compressed: name.compressed,
                 type: view.getUint16(offset), qclass: view.getUint16(offset + 2) });
             offset += 4;
         }
         const questionEnd = offset;
-        const recordCount = view.getUint16(6) + view.getUint16(8) + view.getUint16(10);
         let opt=null,optCount=0;const records=[];
         for (let i = 0; i < recordCount; i++) {
             const start=offset;
             const owner = readName(offset);
             offset = owner.end;
             if (offset + 10 > bytes.length) return null;
+            const rtype = view.getUint16(offset);
+            const rttl = view.getUint32(offset + 4);
             const rdlength = view.getUint16(offset + 8);
-            const record={type:view.getUint16(offset),ttl:view.getUint32(offset+4),ttlOffset:offset+4};
+            const record={type:rtype,ttl:rttl,ttlOffset:offset+4};
             if(details){
-                record.owner=owner.key;record.rrclass=view.getUint16(offset+2);
+                record.ownerLabels=owner.labels;record.rrclass=view.getUint16(offset+2);
                 const begin=offset+10,end=begin+rdlength;
                 if(end>bytes.length)return null;
-                if(record.type===5){const target=readName(begin);if(target.end!==end)return null;record.target=target.key;}
-                if(record.type===6){const mname=readName(begin);if(mname.end>=end)return null;const rname=readName(mname.end);if(rname.end+20!==end)return null;record.minimum=view.getUint32(end-4);}
+                if(rtype===5){const target=readName(begin);if(target.end!==end)return null;record.targetLabels=target.labels;}
+                if(rtype===6){const mname=readName(begin);if(mname.end>=end)return null;const rname=readName(mname.end);if(rname.end+20!==end)return null;record.minimum=view.getUint32(end-4);}
             }
             records.push(record);
-            if(view.getUint16(offset)===41 && i>=view.getUint16(6)+view.getUint16(8) && bytes[start]===0) {
-                opt={start,dataStart:offset+10,end:offset+10+rdlength,rdlength,ttl:view.getUint32(offset+4)};
+            if(rtype===41 && i>=optThreshold && bytes[start]===0) {
+                opt={start,dataStart:offset+10,end:offset+10+rdlength,rdlength,ttl:rttl};
                 optCount++;
             }
             offset += 10 + rdlength;
@@ -2560,7 +2680,7 @@ function inspectDnsWire(buffer, details = false) {
     }
 }
 
-async function forwardQuery(body, upstreams = UPSTREAM_DNS_LIST, preferRecord = false, injection = null) {
+async function forwardQueryPacket(body, upstreams = UPSTREAM_DNS_LIST, preferRecord = false, injection = null, parsedQuery = null) {
     const reqInit = {
         method: 'POST',
         headers: { 'Content-Type': 'application/dns-message', 'Accept': 'application/dns-message' },
@@ -2568,14 +2688,16 @@ async function forwardQuery(body, upstreams = UPSTREAM_DNS_LIST, preferRecord = 
     };
     const query = new Uint8Array(body);
     const queryId = query.byteLength >= 2 ? new DataView(query.buffer, query.byteOffset, query.byteLength).getUint16(0) : 0;
-    const parsedQuery = inspectDnsWire(body);
+    if (!parsedQuery) parsedQuery = inspectDnsWire(body);
     // Race valid complete DNS replies, not just the first HTTP-200 header.
     // A temporary DNS SERVFAIL is not a successful upstream resolution.
-    const requestUpstream = url =>
+    const requestUpstream = (url, signal) =>
         fetchWithTimeout(url, reqInit, 2000, async res => {
             if (!res.ok || !(res.headers.get('Content-Type') || '').toLowerCase().startsWith('application/dns-message')) {
                 throw new Error('upstream returned non-DNS response');
             }
+            const claimedLen = Number(res.headers.get('Content-Length') || 0);
+            if (claimedLen > 65535) throw new Error('bad DNS packet length');
             const packet = await res.arrayBuffer();
             if (packet.byteLength < 12 || packet.byteLength > 65535) throw new Error('bad DNS packet length');
             const reply = inspectDnsWire(packet);
@@ -2583,7 +2705,7 @@ async function forwardQuery(body, upstreams = UPSTREAM_DNS_LIST, preferRecord = 
                 (reply.flags & 0x7800) !== (parsedQuery.flags & 0x7800) ||
                 [2, 5].includes(reply.flags & 0x0f) ||
                 reply.questions.length !== parsedQuery.questions.length ||
-                reply.questions.some((question, i) => question.key !== parsedQuery.questions[i].key ||
+                reply.questions.some((question, i) => !sameLabels(question.labels, parsedQuery.questions[i].labels) ||
                     question.type !== parsedQuery.questions[i].type ||
                     question.qclass !== parsedQuery.questions[i].qclass)) {
                 throw new Error('invalid DNS reply or SERVFAIL');
@@ -2593,11 +2715,15 @@ async function forwardQuery(body, upstreams = UPSTREAM_DNS_LIST, preferRecord = 
             // name matching is case-insensitive; try another upstream instead.
             // Only the one-question, uncompressed form can be compared byte-for-byte.
             if(parsedQuery.questions.length===1 && !parsedQuery.questions[0].compressed) {
-                const originalQuestion=query.subarray(12,parsedQuery.questionEnd);
-                const echoedQuestion=new Uint8Array(packet).subarray(12,reply.questionEnd);
-                if(reply.questions[0].compressed || echoedQuestion.length!==originalQuestion.length ||
-                   !originalQuestion.every((b,i)=>b===echoedQuestion[i]))
+                const origLen=parsedQuery.questionEnd-12;
+                const echoLen=reply.questionEnd-12;
+                if(reply.questions[0].compressed || echoLen!==origLen)
                     throw new Error('upstream changed DNS question casing or bytes');
+                const echoedQuestion=new Uint8Array(packet,12,echoLen);
+                for(let i=0;i<origLen;i++) {
+                    if(query[12+i]!==echoedQuestion[i])
+                        throw new Error('upstream changed DNS question casing or bytes');
+                }
             }
             // A truncated packet or extended DNS RCODE is not a usable reply for
             // any type (including TXT/MX). Retry another resolver instead.
@@ -2610,29 +2736,29 @@ async function forwardQuery(body, upstreams = UPSTREAM_DNS_LIST, preferRecord = 
             // DoH uses reliable transport: a truncated DNS response is never
             // a complete answer, including TXT/MX/DNSSEC and other uncached types.
             // Retry another upstream rather than returning TC=1 to AdGuard.
-            if((reply.flags&0x0200) || ![0,3].includes(code) ||
+            if((reply.flags&0x0200) || (code!==0 && code!==3) ||
                reply.optCount>1 || ednsVersion!==0) {
                 throw new Error('incomplete or erroneous DNS record reply');
             }
             // Validate injected ECS before selecting a winner; an incompatible
             // resolver must not prevent the other domestic resolver from winning.
-            const clientPacket=injection?stripBalancedEcs(packet,injection):packet;
+            const clientPacket=injection?stripBalancedEcs(packet,injection,reply):packet;
             if(!clientPacket)throw new Error('incompatible ECS response');
-            const response=new Response(clientPacket,{headers:{'Content-Type':'application/dns-message'}});
             // For ordinary balanced address/HTTPS queries, give the other configured
             // resolver a chance if the first returns no requested record.
-            const answers=reply.records.slice(0,new DataView(packet).getUint16(6));
-            const rank=(reply.flags&0x0200)?-1:code===0?
-                (answers.some(r=>r.type===parsedQuery.questions[0]?.type)?3:answers.some(r=>r.type===5)?2:1):
-                code===3?0:-1;
-            return {response,rank};
-        });
+            const anCount=new DataView(packet).getUint16(6);
+            const answers=reply.records.slice(0,anCount);
+            const qType=parsedQuery.questions[0]?.type;
+            const rank=code===0?
+                (answers.some(r=>r.type===qType)?3:answers.some(r=>r.type===5)?2:1):0;
+            return {packet:clientPacket,parsed:clientPacket===packet?reply:null,rank};
+        }, signal);
     try {
         const selected=await raceUpstreams(upstreams, 'wire', requestUpstream,
             value=>!preferRecord || value.rank===3,
             (a,b)=>!a || b.rank>a.rank?b:a,
             parsedQuery?.questions?.length===1 ? parsedQuery.questions[0].type : 0);
-        return selected.response;
+        return {packet:selected.packet,parsed:selected.parsed};
     } catch {
         // Do not turn a 503 HTML page into HTTP 200 application/dns-message.
         // Return a valid SERVFAIL packet with the original uncompressed question.
@@ -2647,10 +2773,15 @@ async function forwardQuery(body, upstreams = UPSTREAM_DNS_LIST, preferRecord = 
         view.setUint16(2, 0x8082 | (requestFlags & 0x0110));
         view.setUint16(4, preserveQuestion ? 1 : 0);
         view.setUint16(6, 0); view.setUint16(8, 0); view.setUint16(10, 0);
-        return new Response(output.buffer, {
-            headers: { 'Content-Type': 'application/dns-message' }
-        });
+        return {packet:output.buffer,parsed:null};
     }
+}
+
+async function forwardQuery(body, upstreams = UPSTREAM_DNS_LIST, preferRecord = false, injection = null, parsedQuery = null) {
+    const { packet } = await forwardQueryPacket(body, upstreams, preferRecord, injection, parsedQuery);
+    return new Response(packet, {
+        headers: { 'Content-Type': 'application/dns-message' }
+    });
 }
 
 /**
@@ -2828,13 +2959,14 @@ function generateRandomIPv4(prefixStr) {
  */
 function generateRandomIPv6(prefixStr) {
     const [addrStr, bitsStr] = prefixStr.split('/');
-    const prefixLen = parseInt(bitsStr, 10);
-    if (isNaN(prefixLen) || prefixLen < 0 || prefixLen > 128) return [];
+    const prefixLen = bitsStr === undefined ? 128 : parseInt(bitsStr, 10);
+    if (isNaN(prefixLen) || prefixLen < 0 || prefixLen > 128 || !ipv6ToBytes(addrStr)) return [];
 
-    // 将前缀地址转换为 128 位 BigInt
-    const baseIP = ipv6ToBigInt(addrStr);
+    // 将前缀地址转换为 128 位 BigInt 并按前缀掩码清零主机位
     const hostBits = 128 - prefixLen;
     const maxHost = (1n << BigInt(hostBits)) - 1n;
+    const net = ipv6ToBigInt(addrStr) & ~maxHost;
+    if (hostBits <= 1) return [bigIntToIPv6(net)];
 
     // 主机位不能全0（网络地址）和全1（广播地址），实际 Google 全段可用，这里保守过滤
     const minHost = 1n;
@@ -2843,8 +2975,7 @@ function generateRandomIPv6(prefixStr) {
     const ips = [];
     for (let i = 0; i < RANDOM_IPV6_COUNT; i++) {
         const randomHost = randomBigInt(minHost, maxValidHost);
-        const fullIP = baseIP | randomHost;
-        ips.push(bigIntToIPv6(fullIP));
+        ips.push(bigIntToIPv6(net | randomHost));
     }
     return ips;
 }
@@ -2854,6 +2985,7 @@ function generateRandomIPv6(prefixStr) {
  */
 function randomBigInt(min, max) {
     const range = max - min + 1n;
+    if (range <= 0n) return min;
     const bits = range.toString(2).length;
     let rand;
     const maxAttempts = 10; // 防止无限循环
@@ -2866,7 +2998,7 @@ function randomBigInt(min, max) {
         }
         const mask = (1n << BigInt(bits)) - 1n;
         rand = rand & mask;
-        if (rand <= range) {
+        if (rand < range) {
             return min + rand;
         }
     }
@@ -2921,7 +3053,7 @@ function getPrefixIPs(prefixStr) {
     // IPv4 CIDR：generateRandomIPv6 会把 "1.2.3.0" 按十六进制解析成 1n，
     // 再当 IPv6 前缀随机出不可达地址，必须单独处理。
     const ips = prefixStr.includes(':') ? generateRandomIPv6(prefixStr) : generateRandomIPv4(prefixStr);
-    prefixCache.set(prefixStr, { ips, expire: Date.now() + PREFIX_CACHE_TTL });
+    boundedCacheSet(prefixCache, prefixStr, { ips, expire: Date.now() + PREFIX_CACHE_TTL }, MAX_PREFIX_CACHE);
     return ips;
 }
 
@@ -3042,6 +3174,22 @@ function bytesToIp(bytes) { return Array.from(bytes).join('.'); }
 function bytesToIp6(bytes) { return formatIPv6(bytes); }
 
 // ===================== CIDR 编译与匹配 =====================
+function mergeIntervals(ranges) {
+    if (ranges.length <= 1) return ranges;
+    ranges.sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : (a.end < b.end ? -1 : a.end > b.end ? 1 : 0));
+    const merged = [ranges[0]];
+    for (let i = 1; i < ranges.length; i++) {
+        const prev = merged[merged.length - 1];
+        const cur = ranges[i];
+        if (cur.start <= prev.end + (typeof prev.end === 'bigint' ? 1n : 1)) {
+            if (cur.end > prev.end) prev.end = cur.end;
+        } else {
+            merged.push(cur);
+        }
+    }
+    return merged;
+}
+
 function compileCidrs(cidrList) {
     const v4 = [], v6 = [];
     for (const cidr of cidrList) {
@@ -3049,29 +3197,43 @@ function compileCidrs(cidrList) {
             const [ip, bitsStr] = cidr.split('/');
             const bits = parseInt(bitsStr, 10);
             if (ip.includes(':')) {
-                const mask = ~( (1n << (128n - BigInt(bits))) - 1n );
-                const ipBn = ipv6ToBigInt(ip);
-                v6.push({ start: ipBn & mask, end: (ipBn & mask) | ( (1n << (128n - BigInt(bits))) - 1n ) });
+                if (isNaN(bits) || bits < 0 || bits > 128 || !ipv6ToBytes(ip)) continue;
+                const hostMask = (1n << BigInt(128 - bits)) - 1n;
+                const start = ipv6ToBigInt(ip) & ~hostMask;
+                v6.push({ start, end: start | hostMask });
             } else {
-                const mask = ~((1 << (32 - bits)) - 1);
-                const ipNum = ipToLong(ip);
-                v4.push({ start: (ipNum & mask) >>> 0, end: ((ipNum & mask) | ((1 << (32 - bits)) - 1)) >>> 0 });
+                if (isNaN(bits) || bits < 0 || bits > 32 || !ipToBytes(ip)) continue;
+                const hostMask = bits === 0 ? 0xffffffff : (bits === 32 ? 0 : ((1 << (32 - bits)) - 1) >>> 0);
+                const start = (ipToLong(ip) & ~hostMask) >>> 0;
+                v4.push({ start, end: (start | hostMask) >>> 0 });
             }
         } catch (e) {}
     }
-    return { v4, v6 };
+    return { v4: mergeIntervals(v4), v6: mergeIntervals(v6) };
+}
+
+function inSortedIntervals(val, ranges) {
+    let lo = 0, hi = ranges.length - 1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const r = ranges[mid];
+        if (val < r.start) hi = mid - 1;
+        else if (val > r.end) lo = mid + 1;
+        else return true;
+    }
+    return false;
 }
 
 function isIpInCidrs(ip, compiled) {
     if (ip.includes(':')) {
         try {
-            const ipBn = ipv6ToBigInt(ip);
-            return compiled.v6.some(r => ipBn >= r.start && ipBn <= r.end);
+            if (!ipv6ToBytes(ip)) return false;
+            return inSortedIntervals(ipv6ToBigInt(ip), compiled.v6);
         } catch {}
     } else {
         try {
-            const ipNum = ipToLong(ip);
-            return compiled.v4.some(r => ipNum >= r.start && ipNum <= r.end);
+            if (!ipToBytes(ip)) return false;
+            return inSortedIntervals(ipToLong(ip), compiled.v4);
         } catch {}
     }
     return false;
@@ -3147,35 +3309,37 @@ async function limitedResponseText(response, maxBytes) {
     const bytes = new Uint8Array(size);
     let pos = 0;
     for (const p of parts) { bytes.set(p, pos); pos += p.byteLength; }
-    return new TextDecoder().decode(bytes);
+    return TEXT_DECODER.decode(bytes);
 }
 
-async function applySubConfig(config, env) {
+const AREA_MAP = {
+    'hk': '香港','hkg': '香港','sg': '新加坡','sin': '新加坡',
+    'jp': '日本','tyo': '东京','nrt': '东京','kr': '韩国','sel': '首尔','icn': '首尔',
+    'us': '美国','lax': '洛杉矶','sfo': '旧金山','sea': '西雅图',
+    'uk': '英国','lhr': '伦敦','man': '曼彻斯特','de': '德国','fra': '法兰克福','ber': '柏林',
+    'tw': '台湾','tpe': '台北','khh': '高雄','mo': '澳门','mfm': '澳门',
+    'th': '泰国','bkk': '曼谷','vn': '越南','sgn': '胡志明','han': '河内',
+    'id': '印尼','cgk': '雅加达','ph': '菲律宾','mnl': '马尼拉','my': '马来西亚','kul': '吉隆坡',
+    'in': '印度','bom': '孟买','maa': '金奈','au': '澳大利亚','syd': '悉尼',
+    'fr': '法国','par': '巴黎','nl': '荷兰','ams': '阿姆斯特丹','ca': '加拿大','yvr': '温哥华','yyz': '多伦多',
+    'ru': '俄罗斯','mow': '莫斯科','ae': '阿联酋','dxb': '迪拜','sa': '沙特','jed': '吉达',
+    'za': '南非','jnb': '约翰内斯堡','br': '巴西','sao': '圣保罗','mx': '墨西哥','mex': '墨西哥城',
+    'ar': '阿根廷','eze': '布宜诺斯艾利斯','it': '意大利','mxp': '米兰',
+    'es': '西班牙','bcn': '巴塞罗那','ch': '瑞士','zrh': '苏黎世','se': '瑞典','arn': '斯德哥尔摩',
+    'no': '挪威','osl': '奥斯陆','fi': '芬兰','hel': '赫尔辛基','pl': '波兰','waw': '华沙',
+    'cz': '捷克','prg': '布拉格','at': '奥地利','vie': '维也纳','ie': '爱尔兰','dub': '都柏林',
+    'pt': '葡萄牙','lis': '里斯本','gr': '希腊','ath': '雅典','il': '以色列','tlv': '特拉维夫',
+    'tr': '土耳其','ist': '伊斯坦布尔'
+};
+
+async function applySubConfig(config, env, ctx = null) {
     const sub = config.sub;
     if (!sub) return;
     const excludeItems = new Set(
         (config.exclude || '').split(',').map(s => s.trim()).filter(s => s)
     );
     const areaFilter = (config.area || '').trim().toLowerCase();
-    const areaMap = {
-        'hk': '香港','hkg': '香港','sg': '新加坡','sin': '新加坡',
-        'jp': '日本','tyo': '东京','nrt': '东京','kr': '韩国','sel': '首尔','icn': '首尔',
-        'us': '美国','lax': '洛杉矶','sfo': '旧金山','sea': '西雅图',
-        'uk': '英国','lhr': '伦敦','man': '曼彻斯特','de': '德国','fra': '法兰克福','ber': '柏林',
-        'tw': '台湾','tpe': '台北','khh': '高雄','mo': '澳门','mfm': '澳门',
-        'th': '泰国','bkk': '曼谷','vn': '越南','sgn': '胡志明','han': '河内',
-        'id': '印尼','cgk': '雅加达','ph': '菲律宾','mnl': '马尼拉','my': '马来西亚','kul': '吉隆坡',
-        'in': '印度','bom': '孟买','maa': '金奈','au': '澳大利亚','syd': '悉尼',
-        'fr': '法国','par': '巴黎','nl': '荷兰','ams': '阿姆斯特丹','ca': '加拿大','yvr': '温哥华','yyz': '多伦多',
-        'ru': '俄罗斯','mow': '莫斯科','ae': '阿联酋','dxb': '迪拜','sa': '沙特','jed': '吉达',
-        'za': '南非','jnb': '约翰内斯堡','br': '巴西','sao': '圣保罗','mx': '墨西哥','mex': '墨西哥城',
-        'ar': '阿根廷','eze': '布宜诺斯艾利斯','it': '意大利','mxp': '米兰',
-        'es': '西班牙','bcn': '巴塞罗那','ch': '瑞士','zrh': '苏黎世','se': '瑞典','arn': '斯德哥尔摩',
-        'no': '挪威','osl': '奥斯陆','fi': '芬兰','hel': '赫尔辛基','pl': '波兰','waw': '华沙',
-        'cz': '捷克','prg': '布拉格','at': '奥地利','vie': '维也纳','ie': '爱尔兰','dub': '都柏林',
-        'pt': '葡萄牙','lis': '里斯本','gr': '希腊','ath': '雅典','il': '以色列','tlv': '特拉维夫',
-        'tr': '土耳其','ist': '伊斯坦布尔'
-    };
+    const areaKeywords = areaFilter ? areaFilter.split(',').map(k => k.trim()).filter(Boolean) : [];
     const entries = sub.split(',').map(s => s.trim()).filter(s => s).slice(0, 4);
     const allIps = new Set();
     const allDomains = new Set();
@@ -3196,7 +3360,7 @@ async function applySubConfig(config, env) {
             const cachedText = await readCache(cacheKey);
             if (cachedText) {
                 content = cachedText;
-                subCache.set(url, { content, expire: Date.now() + SUB_CACHE_TTL });
+                boundedCacheSet(subCache, url, { content, expire: Date.now() + SUB_CACHE_TTL }, MAX_SUB_CACHE);
             } else {
                  // 3. 远程下载（原有逻辑）
                try {
@@ -3209,19 +3373,20 @@ async function applySubConfig(config, env) {
                     clearTimeout(timer);
                 }
                 if (content !== null) {
-                    subCache.set(url, { content, expire: Date.now() + SUB_CACHE_TTL });
-                     // 异步写入 Cache API（新增）
-                    writeCache(cacheKey, content, SUB_CACHE_TTL / 1000);
+                    boundedCacheSet(subCache, url, { content, expire: Date.now() + SUB_CACHE_TTL }, MAX_SUB_CACHE);
+                    const write = writeCache(cacheKey, content, SUB_CACHE_TTL / 1000);
+                    if (ctx?.waitUntil) ctx.waitUntil(write);
+                    else await write;
                 } else if (cached) {
                     content = cached.content;
-                    cached.expire = Date.now() + SUB_CACHE_TTL; // 延长过期时间                
+                    cached.expire = Date.now() + 60_000; // 失败短期退避重试
                 }
             } catch (e) {
-                console.error('sub fetch error:', e);
-                if (cached){ 
+                console.error(JSON.stringify({ event: 'sub_fetch_error', error: e instanceof Error ? e.message : String(e) }));
+                if (cached) {
                     content = cached.content;
-                    cached.expire = Date.now() + SUB_CACHE_TTL;
-                }   
+                    cached.expire = Date.now() + 60_000;
+                }
               }
            }
         }
@@ -3236,18 +3401,15 @@ async function applySubConfig(config, env) {
                     comment = line.substring(commentIndex + 1).trim();
                     line = line.substring(0, commentIndex).trim();
                 }
-                if (areaFilter && comment) {
+                if (areaKeywords.length > 0 && comment) {
                     const commentLower = comment.toLowerCase();
-                    const keywords = areaFilter.split(',').map(k => k.trim()).filter(k => k);
-                    if (keywords.length > 0) {
-                        const matched = keywords.some(keyword => {
-                            if (commentLower.includes(keyword)) return true;
-                            const chineseName = areaMap[keyword];
-                            if (chineseName && comment.includes(chineseName)) return true;
-                            return false;
-                        });
-                        if (!matched) return null;
-                    }
+                    const matched = areaKeywords.some(keyword => {
+                        if (commentLower.includes(keyword)) return true;
+                        const chineseName = AREA_MAP[keyword];
+                        if (chineseName && comment.includes(chineseName)) return true;
+                        return false;
+                    });
+                    if (!matched) return null;
                 }
                 return line;
             })

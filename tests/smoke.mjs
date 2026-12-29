@@ -1491,4 +1491,161 @@ binaryReplyOverride=null;
     assert.equal((await regionalRead('US','192.0.2.123')).headers.get('X-DNS-Cache-Status'),'negative-hit');
   } finally {Date.now=saved;binaryReplyOverride=null;}
 }
+// Regression tests for optimization and hardening changes.
+{
+  // 1. Blocked address families must not trigger unused upstream hint queries.
+  const beforeSkip = calls.length;
+  await apiAnswer('skip-v6.example', 'HTTPS', 'enhance=rule&rules=' + encodeURIComponent('skip-v6.example:-noAAAA'));
+  assert.equal(calls.slice(beforeSkip).some(c => {
+    const u = new URL(c);
+    return u.searchParams.get('name') === 'skip-v6.example' && u.searchParams.get('type') === '28';
+  }), false, 'noAAAA rule must skip upstream AAAA hint fetch');
+  const beforeSkip4 = calls.length;
+  await apiAnswer('skip-v4.example', 'HTTPS', 'enhance=rule&rules=' + encodeURIComponent('skip-v4.example:-noA'));
+  assert.equal(calls.slice(beforeSkip4).some(c => {
+    const u = new URL(c);
+    return u.searchParams.get('name') === 'skip-v4.example' && u.searchParams.get('type') === '1';
+  }), false, 'noA rule must skip upstream A hint fetch');
+  const beforeCfSkip = calls.length;
+  await apiAnswer('cloudflare.com', 'HTTPS', 'enhance=off&nocf6=true&cf=cf-skip.example');
+  assert.equal(calls.slice(beforeCfSkip).some(c => {
+    const u = new URL(c);
+    return u.searchParams.get('name') === 'cf-skip.example' && u.searchParams.get('type') === '28';
+  }), false, 'nocf6=true must skip CF domain AAAA resolution');
+
+  // 2. IPv6 /128 prefix and unaligned prefix stay strictly within the prefix boundary.
+  const host128 = await apiAnswer('ipv6-128.example', 'AAAA', 'enhance=rule&rules=' + encodeURIComponent('ipv6-128.example:2001:db8:abcd:ef00::1/128-noA'));
+  assert.deepEqual(host128.answers, ['2001:db8:abcd:ef00::1']);
+  const host127 = await apiAnswer('ipv6-127.example', 'AAAA', 'enhance=rule&rules=' + encodeURIComponent('ipv6-127.example:2001:db8:abcd:ef00::1/127-noA'));
+  assert.deepEqual(host127.answers, ['2001:db8:abcd:ef00::']);
+  const unaligned64 = await apiAnswer('ipv6-unaligned.example', 'AAAA', 'enhance=rule&rules=' + encodeURIComponent('ipv6-unaligned.example:2001:db8:abcd:ef00::1234/64-noA'));
+  assert.ok(unaligned64.answers.length > 0 && unaligned64.answers.every(ip => ip.startsWith('2001:db8:abcd:ef00:') && ip !== '2001:db8:abcd:ef00::1234'));
+
+  // 3. Timing-safe /log auth rejects missing, same-length wrong, and different-length wrong tokens.
+  const adminEnv = { DOH_ADMIN_TOKEN: 'secret-token' };
+  for (const hdr of [{}, { Authorization: 'Bearer secret-tokeX' }, { Authorization: 'Bearer short' }, { Authorization: 'Basic secret-token' }]) {
+    assert.equal((await request('/log', { headers: hdr }, adminEnv)).status, 404);
+  }
+  assert.equal((await request('/log', { headers: { Authorization: 'Bearer secret-token' } }, adminEnv)).status, 200);
+
+  // 4. Malformed RFC3597 alpn/ipv4hint/ipv6hint lengths are rejected rather than truncated.
+  const realFetchForRfc = globalThis.fetch;
+  try {
+    globalThis.fetch = async (input, init) => {
+      const u = new URL(String(input));
+      const host = u.searchParams.get('name');
+      if (host?.startsWith('rfc3597-malformed-') && Number(u.searchParams.get('type')) === 65) {
+        const payloads = {
+          // alpn length=0 (invalid zero-length protocol ID)
+          'rfc3597-malformed-alpn-zero.example': '000100000100010000050003010203',
+          // alpn claims 5 bytes, only 2 remain
+          'rfc3597-malformed-alpn-trunc.example': '0001000001000305683300050003010203',
+          // ipv4hint length 5 (not divisible by 4)
+          'rfc3597-malformed-v4.example': '00010000040005c00002010000050003010203',
+          // ipv6hint length 15 (not divisible by 16)
+          'rfc3597-malformed-v6.example': '0001000006000f20010db8000000000000000000000000050003010203'
+        };
+        const hex = payloads[host];
+        return Response.json({ Status: 0, Question: [{ name: host + '.', type: 65 }],
+          Answer: [{ name: host, type: 65, TTL: 45, data: '\\# ' + (hex.length / 2) + ' ' + hex }] });
+      }
+      return realFetchForRfc(input, init);
+    };
+    for (const host of ['rfc3597-malformed-alpn-zero.example', 'rfc3597-malformed-alpn-trunc.example', 'rfc3597-malformed-v4.example', 'rfc3597-malformed-v6.example']) {
+      const value = await apiAnswer('cloudflare.com', 'HTTPS', 'enhance=off&ech=' + host);
+      assert.ok(!value.ech, 'malformed RFC3597 param must reject record: ' + host);
+    }
+  } finally {
+    globalThis.fetch = realFetchForRfc;
+  }
+
+  // 5. High-bit SOA minimum must be treated as zero and never negative-cached.
+  const nameEnc = value => Buffer.concat([...value.split('.').map(l => Buffer.concat([Buffer.from([l.length]), Buffer.from(l)])), Buffer.from([0])]);
+  const highBitSoaQuery = question('negative-highbit-soa.example.cn', 28);
+  binaryReplyOverride = q => {
+    const p = Buffer.from(q); p.writeUInt16BE(0x8180, 2); p.writeUInt16BE(0, 6); p.writeUInt16BE(1, 8); p.writeUInt16BE(0, 10);
+    const fields = Buffer.alloc(20); fields.writeUInt32BE(0x80000010, 16);
+    const rdata = Buffer.concat([nameEnc('ns.example.cn'), nameEnc('hostmaster.example.cn'), fields]);
+    const h = Buffer.alloc(10); h.writeUInt16BE(6, 0); h.writeUInt16BE(1, 2); h.writeUInt32BE(60, 4); h.writeUInt16BE(rdata.length, 8);
+    return Buffer.concat([p, nameEnc('example.cn'), h, rdata]);
+  };
+  const highBitResp = await request('/ech?enhance=balanced&cnEcs=off', { method: 'POST', headers: { 'Content-Type': 'application/dns-message' }, body: highBitSoaQuery });
+  assert.notEqual(highBitResp.headers.get('X-DNS-Cache-Status'), 'negative-stored');
+  binaryReplyOverride = null;
+
+  // 6. Hedged race aborts losing upstream fetch without recording a fake failure.
+  const savedFetchForAbort = globalThis.fetch;
+  let abortedCount = 0;
+  let raceSeen = 0;
+  try {
+    const beforeAbortMetrics = await monitor();
+    const firstKey = beforeAbortMetrics.upstreams;
+    globalThis.fetch = async (input, init = {}) => {
+      if (init.method === 'POST' && init.body && Buffer.from(init.body).includes(Buffer.from('hedge-abort'))) {
+        if (raceSeen++ === 0) {
+          return new Promise((resolve, reject) => {
+            init.signal?.addEventListener('abort', () => {
+              abortedCount++;
+              reject(new DOMException('Aborted', 'AbortError'));
+            }, { once: true });
+          });
+        }
+        const reply = Buffer.from(init.body);
+        reply.writeUInt16BE(0x8180, 2); reply.writeUInt16BE(1, 6);
+        const rr = Buffer.from([0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 77]);
+        return new Response(Buffer.concat([reply, rr]), { headers: { 'Content-Type': 'application/dns-message' } });
+      }
+      return savedFetchForAbort(input, init);
+    };
+    const abortResp = await request('/ech?enhance=balanced&cnEcs=off', {
+      method: 'POST', headers: { 'Content-Type': 'application/dns-message' }, body: question('hedge-abort.example.cn', 1)
+    });
+    assert.equal(abortResp.status, 200);
+    assert.equal(Buffer.from(await abortResp.arrayBuffer()).readUInt16BE(6), 1);
+    assert.equal(abortedCount, 1, 'losing hedged upstream must be aborted');
+    const afterAbortMetrics = await monitor();
+    const prevFailed = firstKey.reduce((n, u) => n + u.failed, 0);
+    const nextFailed = afterAbortMetrics.upstreams.reduce((n, u) => n + u.failed, 0);
+    assert.equal(nextFailed, prevFailed, 'aborted losing upstream must not be counted as failed');
+  } finally {
+    globalThis.fetch = savedFetchForAbort;
+  }
+
+  // 7. Truncated DNS question label does not throw RangeError.
+  const truncatedLabel = Buffer.alloc(16);
+  truncatedLabel.writeUInt16BE(0x2222, 0);
+  truncatedLabel.writeUInt16BE(0x0100, 2);
+  truncatedLabel.writeUInt16BE(1, 4);
+  truncatedLabel[12] = 60; // claims 60 bytes when only 3 remain
+  const truncResp = await request('/ech', { method: 'POST', headers: { 'Content-Type': 'application/dns-message' }, body: truncatedLabel });
+  assert.equal(truncResp.status, 200);
+
+  // 8. scheduled() does not issue a duplicate non-ECH cloudflare-ech.com HTTPS warmup query.
+  const savedFetchForCron = globalThis.fetch;
+  try {
+    globalThis.fetch = async (input, init) => {
+      const u = new URL(String(input));
+      if (u.searchParams.get('name') === 'cloudflare-ech.com' && u.searchParams.get('type') === '65') {
+        calls.push(u.href);
+        return Response.json({ Status: 0, Question: [{ name: 'cloudflare-ech.com.', type: 65 }],
+          Answer: [{ name: 'cloudflare-ech.com', type: 65, TTL: 600, data: '1 . alpn=h2 ech=AAECAw==' }] });
+      }
+      return savedFetchForCron(input, init);
+    };
+    const warmTasks = [];
+    await worker.scheduled({}, {}, { waitUntil(p) { warmTasks.push(Promise.resolve(p).catch(() => {})); } });
+    await Promise.all(warmTasks);
+    const beforeCron = calls.length;
+    const tasks = [];
+    await worker.scheduled({}, {}, { waitUntil(p) { tasks.push(Promise.resolve(p).catch(() => {})); } });
+    await Promise.all(tasks);
+    const cronEchCalls = calls.slice(beforeCron).filter(c => {
+      const u = new URL(c);
+      return u.searchParams.get('name') === 'cloudflare-ech.com' && u.searchParams.get('type') === '65';
+    });
+    assert.equal(cronEchCalls.length, 0, 'warmed cloudflare-ech.com ECH must not be queried redundantly in scheduled()');
+  } finally {
+    globalThis.fetch = savedFetchForCron;
+  }
+}
 console.log('Doh-ECH smoke tests passed (including record-type hedge, DNS cache TTL, authority aging, Meta ECH and ECS)');
